@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Network Radar Suite - ARP
+Comment=ARP discovery and spoof monitoring
+Exec=@@RADAR@@ arp
+Icon=network-workgroup
+Terminal=true
+Categories=Network;

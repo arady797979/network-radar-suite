@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import pwd
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter, defaultdict
+from datetime import datetime
+from pathlib import Path
+
+# High-contrast ANSI colors safe for both light and dark Konsole themes
+BOLD = "\033[1m"
+RED = "\033[1;31m"
+GREEN = "\033[1;32m"
+YELLOW = "\033[1;33m"
+BLUE = "\033[1;34m"
+MAGENTA = "\033[1;35m"
+CYAN = "\033[1;36m"
+RESET = "\033[0m"
+
+
+def invoking_home() -> Path:
+    """Return the invoking user's home across direct, sudo, and pkexec runs."""
+    try:
+        if os.environ.get("SUDO_USER"):
+            return Path(pwd.getpwnam(os.environ["SUDO_USER"]).pw_dir)
+        if os.environ.get("PKEXEC_UID"):
+            return Path(pwd.getpwuid(int(os.environ["PKEXEC_UID"])).pw_dir)
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (KeyError, ValueError):
+        return Path.home()
+
+
+# Threat-Hunting Signatures: LemonDuck & Cryptojacking
+CRYPTO_PORTS = {3333, 4444, 5555, 7777, 8333, 8888, 9999, 14433, 14444, 45560, 45700}
+LEMONDUCK_PORTS = {445, 135, 139, 1433, 3389, 5985, 5986, 6379}
+CRYPTO_KEYWORDS = re.compile(
+    r"(stratum\+tcp|mining\.subscribe|mining\.authorize|eth_submitlogin|xmrig|monero|minexmr|"
+    r"nanopool|supportxmr|hashvault|moneroocean|f2pool|nicehash|coinhive|cryptonight|randomx)",
+    re.IGNORECASE,
+)
+LEMONDUCK_KEYWORDS = re.compile(
+    r"(lemonduck|powershell|iex\s*\(|invoke-expression|downloadstring|frombase64string|"
+    r"eternalblue|ms17-010|certutil.*-urlcache|bitsadmin|wmic\s+process)",
+    re.IGNORECASE,
+)
+
+
+def init_db(db_path: Path):
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    cur = conn.cursor()
+    cur.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS scan_sessions (
+            session_id TEXT PRIMARY KEY,
+            mode TEXT,
+            start_time TEXT,
+            end_time TEXT,
+            duration_sec INTEGER,
+            wifi_iface TEXT,
+            lan_iface TEXT,
+            pcap_wifi TEXT,
+            pcap_lan TEXT,
+            alert_count INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS ap_history (
+            bssid TEXT,
+            ssid TEXT,
+            channel TEXT,
+            beacon_int TEXT,
+            capabilities TEXT,
+            is_randomized INTEGER,
+            first_seen TEXT,
+            last_seen TEXT,
+            seen_count INTEGER DEFAULT 1,
+            PRIMARY KEY (bssid, ssid)
+        );
+
+        CREATE TABLE IF NOT EXISTS device_history (
+            mac TEXT PRIMARY KEY,
+            ip_last TEXT,
+            role TEXT,
+            is_randomized INTEGER,
+            protocols_seen TEXT,
+            first_seen TEXT,
+            last_seen TEXT,
+            seen_count INTEGER DEFAULT 1
+        );
+
+        CREATE TABLE IF NOT EXISTS threat_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT,
+            timestamp TEXT,
+            category TEXT,
+            severity TEXT,
+            indicator TEXT,
+            details TEXT
+        );
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def is_randomized_mac(mac: str) -> bool:
+    if not mac or len(mac) < 2:
+        return False
+    return mac[1].lower() in {"2", "6", "a", "e"}
+
+
+def iface_exists(iface: str) -> bool:
+    return Path(f"/sys/class/net/{iface}").exists()
+
+
+def iface_has_ip(iface: str) -> bool:
+    if not iface_exists(iface):
+        return False
+    out = subprocess.run(["ip", "-4", "addr", "show", iface], capture_output=True, text=True).stdout
+    return "inet " in out
+
+
+def iface_mode(iface: str) -> str:
+    """Current nl80211 type of an interface ("monitor", "managed", ...)."""
+    out = subprocess.run(["iw", "dev", iface, "info"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "type":
+            return parts[1]
+    return ""
+
+
+class TcpdumpSweepEngine:
+    def __init__(self, wifi_iface: str, lan_iface: str, duration: int, base_dir: Path, mode: str, target_filter: dict | None = None):
+        self.wifi_iface = wifi_iface
+        self.lan_iface = lan_iface
+        self.duration = duration
+        self.base_dir = base_dir
+        self.mode = mode
+        self.target_filter = target_filter or {}
+        self.session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.db_path = base_dir / "recon_history.db"
+        self.conn = init_db(self.db_path)
+
+        self.wifi_pcap = base_dir / "pcaps" / f"{mode}_{self.session_id}_{wifi_iface}.pcap"
+        self.lan_pcap = base_dir / "pcaps" / f"{mode}_{self.session_id}_{lan_iface}.pcap"
+        self.log_file = base_dir / "logs" / f"{mode}_report_{self.session_id}.log"
+        self.scan2_json = base_dir / "scan2_plans" / f"scan2_plan_{self.session_id}.json"
+
+        self.running = True
+        self.procs = []
+        self.was_monitor = False
+
+    def set_monitor_mode(self):
+        if not iface_exists(self.wifi_iface):
+            return False
+        # Remember the starting mode so the adapter is left as it was found.
+        self.was_monitor = iface_mode(self.wifi_iface) == "monitor"
+        subprocess.run(["ip", "link", "set", self.wifi_iface, "down"], check=True)
+        subprocess.run(["iw", "dev", self.wifi_iface, "set", "type", "monitor"], check=True)
+        subprocess.run(["ip", "link", "set", self.wifi_iface, "up"], check=True)
+        return True
+
+    def restore_managed_mode(self):
+        # A dedicated monitor adapter stays in monitor mode.
+        if self.was_monitor or not iface_exists(self.wifi_iface):
+            return
+        subprocess.run(["ip", "link", "set", self.wifi_iface, "down"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["iw", "dev", self.wifi_iface, "set", "type", "managed"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["ip", "link", "set", self.wifi_iface, "up"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def channel_hopper(self, locked_channels: list[int] | None = None):
+        channels = locked_channels or [1, 6, 11, 2, 7, 3, 8, 4, 9, 5, 10, 12, 13, 36, 40, 44, 48, 149, 153, 157, 161]
+        idx = 0
+        while self.running:
+            ch = channels[idx % len(channels)]
+            subprocess.run(
+                ["iw", "dev", self.wifi_iface, "set", "channel", str(ch)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            idx += 1
+            time.sleep(0.75)
+
+    def run_capture(self):
+        start_dt = datetime.now()
+        has_wifi = self.set_monitor_mode()
+        has_lan = iface_has_ip(self.lan_iface)
+
+        if not has_wifi and not has_lan:
+            print(f"{RED}[!] Neither {self.wifi_iface} nor an active {self.lan_iface} interface is available.{RESET}")
+            sys.exit(1)
+
+        # Build BPF filters (focused if Scan 2 target filter provided)
+        wifi_bpf = ""
+        lan_bpf = ""
+        locked_chs = None
+        if self.mode == "scan2" and self.target_filter:
+            macs = self.target_filter.get("target_macs", [])
+            ips = self.target_filter.get("target_ips", [])
+            locked_chs = self.target_filter.get("target_channels") or None
+            if macs:
+                mac_clauses = [f"wlan addr1 {m} or wlan addr2 {m} or wlan addr3 {m}" for m in macs[:12]]
+                wifi_bpf = "(" + " or ".join(mac_clauses) + ")"
+            if ips:
+                ip_clauses = [f"host {ip}" for ip in ips[:12]]
+                lan_bpf = "(" + " or ".join(ip_clauses) + ")"
+
+        if has_wifi:
+            hopper = threading.Thread(target=self.channel_hopper, args=(locked_chs,), daemon=True)
+            hopper.start()
+            cmd_wifi = ["tcpdump", "-i", self.wifi_iface, "-nn", "-e", "-s", "0", "-w", str(self.wifi_pcap)]
+            if wifi_bpf:
+                cmd_wifi.append(wifi_bpf)
+            p_wifi = subprocess.Popen(cmd_wifi, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.procs.append(p_wifi)
+
+        if has_lan:
+            cmd_lan = ["tcpdump", "-i", self.lan_iface, "-nn", "-e", "-s", "0", "-w", str(self.lan_pcap)]
+            if lan_bpf:
+                cmd_lan.append(lan_bpf)
+            p_lan = subprocess.Popen(cmd_lan, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.procs.append(p_lan)
+
+        print(f"{BOLD}{BLUE}===================================================================================={RESET}")
+        print(f"{BOLD} TCPDUMP MONITOR & THREAT-HUNTING ENGINE — STAGE: {self.mode.upper()} ({self.duration}s){RESET}")
+        print(f"{BOLD}{BLUE}===================================================================================={RESET}")
+        print(f"Wi-Fi Monitor : {GREEN}{self.wifi_iface} -> {self.wifi_pcap.name}{RESET}" if has_wifi else f"Wi-Fi Monitor : {YELLOW}Skipped (not present){RESET}")
+        print(f"LAN Passive   : {GREEN}{self.lan_iface} -> {self.lan_pcap.name}{RESET}" if has_lan else f"LAN Passive   : {YELLOW}Skipped (offline){RESET}")
+        print(f"History DB    : {CYAN}{self.db_path}{RESET}")
+        if wifi_bpf or lan_bpf:
+            print(f"Scan 2 Filter : {MAGENTA}{wifi_bpf or lan_bpf}{RESET}")
+        print(f"Hunting For   : {YELLOW}LemonDuck Lateral/C2 | Cryptojacking/Stratum | Router/MAC Spoofing{RESET}")
+        print(f"Press {BOLD}Ctrl+C{RESET} early to stop capture and immediately analyze captured packets.\n")
+
+        start_ts = time.time()
+        try:
+            while self.running:
+                elapsed = int(time.time() - start_ts)
+                remaining = max(0, self.duration - elapsed)
+                wifi_sz = self.wifi_pcap.stat().st_size // 1024 if self.wifi_pcap.exists() else 0
+                lan_sz = self.lan_pcap.stat().st_size // 1024 if self.lan_pcap.exists() else 0
+                pct = min(100, int((elapsed / max(1, self.duration)) * 100))
+                sys.stdout.write(
+                    f"\r{CYAN}[SWEEPING {pct:3d}% | {elapsed:3d}s/{self.duration}s | -{remaining:3d}s] "
+                    f"RF PCAP: {wifi_sz} KB | LAN PCAP: {lan_sz} KB ...{RESET}"
+                )
+                sys.stdout.flush()
+                if elapsed >= self.duration:
+                    break
+                time.sleep(1)
+        finally:
+            sys.stdout.write("\r\033[K")
+            print(f"{BLUE}[*] Stopping tcpdump sniffers...{RESET}")
+            for p in self.procs:
+                if p.poll() is None:
+                    p.send_signal(signal.SIGINT)
+                    try:
+                        p.wait(timeout=3)
+                    except Exception:
+                        p.kill()
+            self.restore_managed_mode()
+
+        end_dt = datetime.now()
+        self.analyze_and_persist(start_dt, end_dt, has_wifi, has_lan)
+
+    def analyze_and_persist(self, start_dt: datetime, end_dt: datetime, has_wifi: bool, has_lan: bool):
+        print(f"{YELLOW}[*] Analyzing captured PCAPs for management frames, protocols, spoofing, LemonDuck & cryptojacking...{RESET}")
+        now_str = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+        cur = self.conn.cursor()
+
+        aps_seen = {}  # bssid -> dict(ssid, ch, beacon_int, cap, count)
+        sta_seen = Counter()
+        deauth_events = []
+        protocols_counter = Counter()
+        ip_to_macs = defaultdict(set)
+        mac_to_ips = defaultdict(set)
+        smb_talkers = Counter()
+        crypto_hits = []
+        lemonduck_hits = []
+        spoof_alerts = []
+
+        # --- 1. Parse Wi-Fi Monitor PCAP via tshark field extraction ---
+        if has_wifi and self.wifi_pcap.exists() and self.wifi_pcap.stat().st_size > 24:
+            cmd = [
+                "tshark", "-n", "-r", str(self.wifi_pcap),
+                "-T", "fields", "-E", "separator=|", "-E", "occurrence=f",
+                "-e", "wlan.fc.type",
+                "-e", "wlan.fc.type_subtype",
+                "-e", "wlan.sa",
+                "-e", "wlan.da",
+                "-e", "wlan.bssid",
+                "-e", "wlan.ssid",
+                "-e", "wlan_radio.channel",
+                "-e", "wlan.fixed.beacon",
+                "-e", "wlan.fixed.capabilities.privacy",
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            for line in proc.stdout:
+                parts = line.rstrip("\r\n").split("|")
+                if len(parts) < 9:
+                    continue
+                ftype, subtype, sa, da, bssid, ssid_raw, ch, bint, priv = parts[:9]
+                sa, da, bssid = sa.lower(), da.lower(), bssid.lower()
+                # tshark prints the subtype as decimal or hex (0x0008) by version.
+                try:
+                    sub_n = int(subtype, 0)
+                except ValueError:
+                    sub_n = -1
+
+                if ftype == "0":
+                    protocols_counter[f"802.11-Mgmt(sub:{subtype})"] += 1
+                elif ftype == "2":
+                    protocols_counter["802.11-Data"] += 1
+
+                for m in (sa, da):
+                    if m and m not in {"ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"} and m != bssid:
+                        sta_seen[m] += 1
+
+                # Beacons / Probe Responses
+                if ftype == "0" and sub_n in (8, 5) and bssid:
+                    ssid = self._decode_ssid(ssid_raw)
+                    cap = "PRIVACY/ENC" if priv in ("1", "True") else "OPEN"
+                    if bssid not in aps_seen:
+                        aps_seen[bssid] = {"ssid": ssid, "ch": ch or "?", "bint": bint or "?", "cap": cap, "count": 1}
+                    else:
+                        aps_seen[bssid]["count"] += 1
+                        if aps_seen[bssid]["ssid"].startswith("<Hidden") and not ssid.startswith("<Hidden"):
+                            aps_seen[bssid]["ssid"] = ssid
+
+                # Deauth / Disassoc
+                if ftype == "0" and sub_n in (12, 10):
+                    deauth_events.append((sa, da, bssid, ch))
+            proc.wait()
+
+        # --- 2. Parse LAN PCAP for Protocols, ARP Spoofing, LemonDuck & Cryptojacking ---
+        if has_lan and self.lan_pcap.exists() and self.lan_pcap.stat().st_size > 24:
+            cmd_lan = [
+                "tshark", "-n", "-r", str(self.lan_pcap),
+                "-T", "fields", "-E", "separator=|", "-E", "occurrence=f",
+                "-e", "_ws.col.Protocol",
+                "-e", "eth.src",
+                "-e", "ip.src",
+                "-e", "ip.dst",
+                "-e", "tcp.dstport",
+                "-e", "udp.dstport",
+                "-e", "dns.qry.name",
+                "-e", "arp.src.proto_ipv4",
+                "-e", "arp.src.hw_mac",
+                "-e", "_ws.col.Info",
+            ]
+            proc_l = subprocess.Popen(cmd_lan, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            for line in proc_l.stdout:
+                parts = line.rstrip("\r\n").split("|")
+                if len(parts) < 10:
+                    continue
+                proto, eth_src, ip_src, ip_dst, tcp_dp, udp_dp, dns_q, arp_ip, arp_mac, info = parts[:10]
+                if proto:
+                    protocols_counter[proto] += 1
+                if eth_src and ip_src:
+                    ip_to_macs[ip_src].add(eth_src.lower())
+                    mac_to_ips[eth_src.lower()].add(ip_src)
+                if arp_ip and arp_mac:
+                    ip_to_macs[arp_ip].add(arp_mac.lower())
+                    mac_to_ips[arp_mac.lower()].add(arp_ip)
+
+                # Port-based LemonDuck & Cryptojacking checks
+                try:
+                    tport = int(tcp_dp) if tcp_dp else 0
+                except Exception:
+                    tport = 0
+
+                if tport in CRYPTO_PORTS:
+                    crypto_hits.append(f"Stratum/Mining port TCP/{tport}: {ip_src} ({eth_src}) -> {ip_dst}")
+                if tport in LEMONDUCK_PORTS:
+                    smb_talkers[f"{ip_src} ({eth_src}) -> {ip_dst}:{tport}"] += 1
+
+                # Payload/DNS signature checks
+                blob = f"{dns_q} {info}"
+                if CRYPTO_KEYWORDS.search(blob):
+                    crypto_hits.append(f"Cryptojacking signature [{proto}] {ip_src} -> {ip_dst}: {blob[:110]}")
+                if LEMONDUCK_KEYWORDS.search(blob):
+                    lemonduck_hits.append(f"LemonDuck/Lateral signature [{proto}] {ip_src} -> {ip_dst}: {blob[:110]}")
+            proc_l.wait()
+
+        # --- 3. Compare Against SQLite Historical Database & Detect Router/MAC Spoofing ---
+        ssid_to_bssids = defaultdict(list)
+        for bssid, info in aps_seen.items():
+            if not info["ssid"].startswith("<Hidden"):
+                ssid_to_bssids[info["ssid"]].append((bssid, info))
+
+            # Query historical DB for this SSID/BSSID
+            cur.execute("SELECT bssid, channel, beacon_int, capabilities FROM ap_history WHERE ssid = ?", (info["ssid"],))
+            hist_rows = cur.fetchall()
+            if hist_rows and not info["ssid"].startswith("<Hidden"):
+                known_bssids = {r[0] for r in hist_rows}
+                if bssid not in known_bssids:
+                    spoof_alerts.append(
+                        f"ROUTER IMPERSONATION (HISTORY): SSID '{info['ssid']}' seen on NEW BSSID {bssid} (CH {info['ch']}, {info['cap']}) "
+                        f"vs historical BSSIDs {sorted(known_bssids)}"
+                    )
+                for hb, hch, hbint, hcap in hist_rows:
+                    if hb == bssid and hcap == "PRIVACY/ENC" and info["cap"] == "OPEN":
+                        spoof_alerts.append(
+                            f"ROUTER SECURITY DOWNGRADE: {bssid} ('{info['ssid']}') switched from ENCRYPTED to OPEN!"
+                        )
+
+            # Upsert into ap_history
+            cur.execute(
+                """
+                INSERT INTO ap_history (bssid, ssid, channel, beacon_int, capabilities, is_randomized, first_seen, last_seen, seen_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(bssid, ssid) DO UPDATE SET
+                    channel=excluded.channel,
+                    beacon_int=excluded.beacon_int,
+                    capabilities=excluded.capabilities,
+                    last_seen=excluded.last_seen,
+                    seen_count=ap_history.seen_count + 1
+                """,
+                (bssid, info["ssid"], info["ch"], info["bint"], info["cap"], int(is_randomized_mac(bssid)), now_str, now_str),
+            )
+
+        # Same-session duplicate SSID across distinct OUI prefixes
+        for ssid, entries in ssid_to_bssids.items():
+            ouis = {b[:8] for b, _ in entries}
+            if len(ouis) > 1:
+                detail = ", ".join(f"{b} (CH {i['ch']}, {i['cap']})" for b, i in entries)
+                spoof_alerts.append(f"EVIL-TWIN / MULTI-OUI SSID '{ssid}': {detail}")
+
+        # IP -> Multiple MACs (ARP Spoofing) or Historical IP MAC shift
+        for ip, macs in ip_to_macs.items():
+            if len(macs) > 1:
+                spoof_alerts.append(f"ARP SPOOFING / MAC COLLISION: IP {ip} claimed by multiple MACs {sorted(macs)}")
+            for m in macs:
+                cur.execute("SELECT ip_last FROM device_history WHERE mac = ?", (m,))
+                row = cur.fetchone()
+                cur.execute(
+                    """
+                    INSERT INTO device_history (mac, ip_last, role, is_randomized, protocols_seen, first_seen, last_seen, seen_count)
+                    VALUES (?, ?, 'LAN_NODE', ?, ?, ?, ?, 1)
+                    ON CONFLICT(mac) DO UPDATE SET
+                        ip_last=excluded.ip_last,
+                        last_seen=excluded.last_seen,
+                        seen_count=device_history.seen_count + 1
+                    """,
+                    (m, ip, int(is_randomized_mac(m)), ",".join(list(protocols_counter.keys())[:8]), now_str, now_str),
+                )
+
+        # Upsert wireless STAs into device_history
+        for sta, cnt in sta_seen.items():
+            cur.execute(
+                """
+                INSERT INTO device_history (mac, ip_last, role, is_randomized, protocols_seen, first_seen, last_seen, seen_count)
+                VALUES (?, '', 'WIFI_STA', ?, '802.11', ?, ?, 1)
+                ON CONFLICT(mac) DO UPDATE SET
+                    last_seen=excluded.last_seen,
+                    seen_count=device_history.seen_count + 1
+                """,
+                (sta, int(is_randomized_mac(sta)), now_str, now_str),
+            )
+
+        # Flag high-volume SMB/WinRM lateral sweeps (LemonDuck behavior)
+        for flow, count in smb_talkers.items():
+            if count >= 5:
+                lemonduck_hits.append(f"High-frequency lateral port sweep ({count} pkts): {flow}")
+
+        if len(deauth_events) >= 5:
+            spoof_alerts.append(f"DEAUTH/DISASSOC STORM: {len(deauth_events)} frames captured during sweep (possible MitM handoff)")
+
+        # Record all threat events in SQLite
+        all_threats = (
+            [("SPOOF_IMPERSONATION", "HIGH", a) for a in spoof_alerts]
+            + [("LEMONDUCK_LATERAL", "CRITICAL", a) for a in set(lemonduck_hits)]
+            + [("CRYPTOJACKING_MINER", "HIGH", a) for a in set(crypto_hits)]
+        )
+        for cat, sev, desc in all_threats:
+            cur.execute(
+                "INSERT INTO threat_events (session_id, timestamp, category, severity, indicator, details) VALUES (?, ?, ?, ?, ?, ?)",
+                (self.session_id, now_str, cat, sev, cat, desc),
+            )
+
+        cur.execute(
+            """
+            INSERT INTO scan_sessions (session_id, mode, start_time, end_time, duration_sec, wifi_iface, lan_iface, pcap_wifi, pcap_lan, alert_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                self.session_id,
+                self.mode,
+                start_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                now_str,
+                int((end_dt - start_dt).total_seconds()),
+                self.wifi_iface,
+                self.lan_iface,
+                str(self.wifi_pcap) if has_wifi else "",
+                str(self.lan_pcap) if has_lan else "",
+                len(all_threats),
+            ),
+        )
+        self.conn.commit()
+
+        # --- 4. Build Scan 2 Ready-to-Dig Target Profile ---
+        target_macs = sorted(
+            {b for b, info in aps_seen.items() if is_randomized_mac(b) or info["cap"] == "OPEN"}
+            | {sta for sta, _ in sta_seen.most_common(10)}
+        )
+        target_ips = sorted({ip for ip in ip_to_macs.keys() if not ip.endswith(".255")})
+        target_channels = sorted({int(i["ch"]) for i in aps_seen.values() if i["ch"].isdigit()})
+
+        scan2_plan = {
+            "generated_from_session": self.session_id,
+            "created_at": now_str,
+            "target_macs": target_macs[:12],
+            "target_ips": target_ips[:12],
+            "target_channels": target_channels,
+            "priority_notes": [desc for _, _, desc in all_threats] or ["No critical anomalies; deep-dig top active APs/clients"],
+        }
+        self.scan2_json.write_text(json.dumps(scan2_plan, indent=2), encoding="utf-8")
+
+        # --- 5. Print & Save Human-Readable Comprehensive Report ---
+        self._emit_report(start_dt, end_dt, aps_seen, sta_seen, protocols_counter, all_threats, scan2_plan)
+
+    def _decode_ssid(self, raw_ssid: str) -> str:
+        if not raw_ssid or raw_ssid == "<MISSING>":
+            return "<Hidden/Empty>"
+        cleaned = raw_ssid.strip()
+        if all(c in "0123456789abcdefABCDEF" for c in cleaned) and len(cleaned) % 2 == 0 and len(cleaned) >= 2:
+            try:
+                raw_bytes = bytes.fromhex(cleaned)
+                if all(b == 0 for b in raw_bytes):
+                    return f"<Hidden SSID ({len(raw_bytes)}B)>"
+                dec = raw_bytes.decode("utf-8", errors="replace")
+                if dec.isprintable():
+                    return dec
+            except Exception:
+                pass
+        return cleaned
+
+    def _emit_report(self, start_dt, end_dt, aps_seen, sta_seen, protocols_counter, all_threats, scan2_plan):
+        cur = self.conn.cursor()
+        total_hist_aps = cur.execute("SELECT COUNT(*) FROM ap_history").fetchone()[0]
+        total_hist_devs = cur.execute("SELECT COUNT(*) FROM device_history").fetchone()[0]
+
+        plain_lines = []
+        plain_lines.append("=" * 96)
+        plain_lines.append(f" TCPDUMP RECON & THREAT-HUNTING REPORT — Session: {self.session_id} ({self.mode.upper()})")
+        plain_lines.append(f" Window      : {start_dt.strftime('%Y-%m-%d %H:%M:%S')} -> {end_dt.strftime('%Y-%m-%d %H:%M:%S')}")
+        plain_lines.append(f" APs Spotted : {len(aps_seen)} | Wireless STAs: {len(sta_seen)} | Threat Alerts: {len(all_threats)}")
+        plain_lines.append(f" History DB  : {total_hist_aps} total APs & {total_hist_devs} total devices tracked in {self.db_path}")
+        plain_lines.append("=" * 96)
+
+        plain_lines.append("\n[1] ACCESS POINTS & ROUTER SPOOFING BASELINE")
+        for bssid, info in sorted(aps_seen.items(), key=lambda x: -x[1]["count"]):
+            rtag = " [RANDOMIZED/VAP MAC]" if is_randomized_mac(bssid) else ""
+            plain_lines.append(
+                f"  • {info['ssid']:26s} | BSSID: {bssid} | CH: {info['ch']:>3s} | {info['cap']:11s} | Frames: {info['count']}{rtag}"
+            )
+
+        plain_lines.append("\n[2] RUNNING PROTOCOLS & TRAFFIC MIX")
+        for proto, cnt in protocols_counter.most_common(15):
+            plain_lines.append(f"  • {proto:26s}: {cnt} packets")
+
+        plain_lines.append("\n[3] THREAT HUNTING (LEMONDUCK / CRYPTOJACKING / SPOOFING)")
+        if not all_threats:
+            plain_lines.append("  [OK] Zero LemonDuck, cryptojacking, or MAC/router spoofing signatures triggered.")
+        else:
+            for cat, sev, desc in all_threats:
+                plain_lines.append(f"  [{sev}] {cat}: {desc}")
+
+        plain_lines.append("\n[4] AUTO-GENERATED SCAN 2 DEEP-DIG TARGET PLAN")
+        plain_lines.append(f"  Target MACs    : {', '.join(scan2_plan['target_macs']) or 'None'}")
+        plain_lines.append(f"  Target Channels: {', '.join(str(c) for c in scan2_plan['target_channels']) or 'All'}")
+        plain_lines.append(f"  Target IPs     : {', '.join(scan2_plan['target_ips']) or 'None'}")
+        plain_lines.append("  Run Scan 2 Now : sudo tcpdump-radar --scan2")
+        plain_lines.append("=" * 96)
+
+        self.log_file.write_text("\n".join(plain_lines) + "\n", encoding="utf-8")
+
+        # High-contrast terminal printout
+        print(f"\n{BOLD}{BLUE}" + "=" * 96 + f"{RESET}")
+        print(f"{BOLD} TCPDUMP {self.mode.upper()} SWEEP COMPLETE — APs: {len(aps_seen)} | Devices: {len(sta_seen)} | Alerts: {len(all_threats)}{RESET}")
+        print(f"{BOLD}{BLUE}" + "=" * 96 + f"{RESET}")
+
+        print(f"\n{BOLD}{CYAN}[1] ACCESS POINTS SPOTTED:{RESET}")
+        for bssid, info in sorted(aps_seen.items(), key=lambda x: -x[1]["count"]):
+            rtag = f" {MAGENTA}[RANDOMIZED/VAP]{RESET}" if is_randomized_mac(bssid) else f" {GREEN}[HARDWARE OUI]{RESET}"
+            print(f"  • {BOLD}{info['ssid']:24s}{RESET} | {bssid} | CH:{info['ch']:>3s} | {info['cap']:11s} | Beacons/Pkts:{info['count']}{rtag}")
+
+        print(f"\n{BOLD}{CYAN}[2] TOP PROTOCOLS OBSERVED:{RESET}")
+        top_protos = ", ".join(f"{p} ({c})" for p, c in protocols_counter.most_common(8))
+        print(f"  {top_protos or 'None captured'}")
+
+        print(f"\n{BOLD}{CYAN}[3] THREAT HUNTING (LEMONDUCK / CRYPTOJACKING / ROUTER & MAC SPOOFING):{RESET}")
+        if not all_threats:
+            print(f"  {GREEN}[✓] CLEAN: Zero LemonDuck, cryptojacking, or spoofing anomalies detected.{RESET}")
+        else:
+            for cat, sev, desc in all_threats:
+                print(f"  {RED}{BOLD}[{sev}] {cat}:{RESET} {RED}{desc}{RESET}")
+
+        print(f"\n{BOLD}{YELLOW}[4] SCAN 2 DEEP-DIG PLAN READY:{RESET}")
+        print(f"  Plan File : {BOLD}{self.scan2_json}{RESET}")
+        print(f"  Targets   : {len(scan2_plan['target_macs'])} MACs across channels {scan2_plan['target_channels']}")
+        print(f"  Next Step : Run {GREEN}{BOLD}sudo tcpdump-radar --scan2{RESET} (or option [2] in the app)")
+        print(f"\n{GREEN}[✓] Report Log :{RESET} {BOLD}{self.log_file}{RESET}")
+        print(f"{GREEN}[✓] History DB :{RESET} {BOLD}{self.db_path}{RESET} ({total_hist_aps} APs, {total_hist_devs} devices tracked)")
+
+
+def main():
+    if os.geteuid() != 0:
+        print(f"{RED}[!] tcpdump-radar requires root privileges for monitor-mode packet capture. Run with sudo.{RESET}")
+        sys.exit(1)
+
+    parser = argparse.ArgumentParser(description="2-Stage tcpdump Monitor & Threat-Hunting Scanner with SQLite History")
+    parser.add_argument("--scan1", action="store_true", help="Run Stage 1 5-minute full-spectrum sweep & generate Scan 2 plan")
+    parser.add_argument("--scan2", action="store_true", help="Run Stage 2 targeted deep-dig capture using latest Scan 1 plan")
+    parser.add_argument("-t", "--time", type=int, default=300, help="Capture duration in seconds (default: 300 = 5 minutes)")
+    parser.add_argument("--wifi", default=os.environ.get("MON_IF", "wlan1"), help="Monitor Wi-Fi interface (default: MON_IF or wlan1)")
+    parser.add_argument("--lan", default=os.environ.get("MGMT_IF", "wlan0"), help="Connected LAN interface for passive protocol sniff (default: MGMT_IF or wlan0)")
+    args = parser.parse_args()
+
+    base_home = invoking_home()
+    report_root = os.environ.get("RADAR_REPORT_ROOT")
+    base_dir = (Path(report_root) if report_root else base_home) / "tcpdump-reports"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    for sub in ("pcaps", "logs", "scan2_plans"):
+        (base_dir / sub).mkdir(exist_ok=True)
+
+    mode = "scan2" if args.scan2 else "scan1"
+    target_filter = None
+
+    if mode == "scan2":
+        plans = sorted((base_dir / "scan2_plans").glob("scan2_plan_*.json"), reverse=True)
+        if not plans:
+            print(f"{RED}[!] No Scan 1 plan found in {base_dir / 'scan2_plans'}. Run --scan1 first.{RESET}")
+            sys.exit(1)
+        target_filter = json.loads(plans[0].read_text(encoding="utf-8"))
+        print(f"{MAGENTA}[*] Loaded Scan 2 target plan from: {plans[0].name}{RESET}")
+
+    engine = TcpdumpSweepEngine(args.wifi, args.lan, args.time, base_dir, mode, target_filter)
+
+    def sig_handler(signum, frame):
+        engine.running = False
+
+    signal.signal(signal.SIGINT, sig_handler)
+    signal.signal(signal.SIGTERM, sig_handler)
+
+    engine.run_capture()
+
+
+if __name__ == "__main__":
+    main()

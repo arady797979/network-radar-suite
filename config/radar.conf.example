@@ -1,0 +1,21 @@
+# Network Radar Suite configuration.
+# Copy to config/radar.conf for a repository-local setup, or to the path used
+# by your installer. Interface names vary; inspect them with: ip link
+
+# This file is sourced by Bash. Keep values as shell assignments.
+
+# Managed interface used for normal network access and active scans.
+: "${MGMT_IF:=wlan0}"
+
+# Monitor-mode interface used for wireless observation and capture.
+# A separate adapter is recommended so management connectivity is preserved.
+: "${MON_IF:=wlan1}"
+
+# Terminal command used by interactive launchers. Arguments may be added by
+# the launcher; use a command available through PATH.
+: "${TERMINAL:=x-terminal-emulator}"
+
+# Optional root for generated output. Each application creates its legacy
+# child directory below this root (for example, arp-reports). It is deliberately
+# unset by default so existing report locations remain unchanged.
+# : "${RADAR_REPORT_ROOT:=${HOME}/.local/state/network-radar-suite}"

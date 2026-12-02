@@ -1,0 +1,939 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Device Radar - IP + MAC intelligence in one clean JSON report
+#
+#   stdout : the JSON report (always)
+#   stderr : prompts, progress, human-readable summary
+#   saves  : ~/device-reports/<UTC>_<ip>_<mac>.json (+ latest.json)
+#
+# Examples
+#   device-radar                                          # interactive prompts
+#   device-radar --ip 1.1.1.1
+#   device-radar --mac 00:00:0c:12:34:56 --discover
+#   device-radar --ip 203.0.113.7 --mac 00:11:22:33:44:55 --scan
+#   device-radar --ip 1.1.1.1 --compact | jq '.ip.geolocation'
+#   device-radar --ip 1.1.1.1 --trace --tls
+#
+# What each identifier can tell you
+#   IP  : approximate location (city-level at best), ASN/org, PTR, RDAP netblock,
+#         registry whois (netblock, abuse contacts), optional offline GeoIP,
+#         traceroute and TLS certificate, plus an nmap port/service scan.
+#   MAC : vendor (OUI), unicast/multicast + universal/local flags, presence on
+#         your LAN (ARP/neigh), DHCP lease hints, and optional LAN discovery.
+#         A client MAC cannot be geolocated. Only Wi-Fi AP BSSIDs can, through
+#         wardriving databases: export GOOGLE_GEOLOCATION_API_KEY=... to enable.
+#
+# Requirements: bash, jq, curl, python3. Optional: nmap, dig, whois, traceroute,
+# geoiplookup, openssl, ieee-data.
+#   device-radar --install             # installs the optional tools (Debian/Kali)
+#
+# Ethics: only query hosts and devices you own or are authorised to test.
+# =============================================================================
+
+set -uo pipefail
+
+TOOL="device-radar"
+VERSION="1.0.0"
+INVOKING_HOME="$HOME"
+if [[ -n "${SUDO_USER:-}" ]]; then
+  INVOKING_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+elif [[ -n "${PKEXEC_UID:-}" ]]; then
+  INVOKING_HOME="$(getent passwd "$PKEXEC_UID" | cut -d: -f6)"
+fi
+INVOKING_HOME="${INVOKING_HOME:-$HOME}"
+REPORT_DIR="${RADAR_REPORT_ROOT:-$INVOKING_HOME}/device-reports"
+
+# ---------------------------------------------------------------------------
+# output helpers (everything human-readable goes to stderr)
+# ---------------------------------------------------------------------------
+if [[ -t 2 ]]; then
+  C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+  C_CYAN=$'\033[36m'; C_YELLOW=$'\033[33m'; C_RED=$'\033[31m'; C_GREEN=$'\033[32m'
+else
+  C_RESET=""; C_BOLD=""; C_DIM=""; C_CYAN=""; C_YELLOW=""; C_RED=""; C_GREEN=""
+fi
+
+say()  { printf '%b\n' "$*" >&2; }
+info() { say "${C_CYAN}::${C_RESET} $*"; }
+warn() { say "${C_YELLOW}!!${C_RESET} $*"; }
+die()  { say "${C_RED}error:${C_RESET} $*"; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+  cat >&2 <<'EOF'
+Device Radar - IP + MAC intelligence, one JSON report
+
+USAGE
+  device-radar [--ip ADDR] [--mac ADDR] [OPTIONS]
+
+INPUT (either, both, or neither for interactive prompts)
+  -i, --ip ADDR       public/private IPv4 or IPv6
+  -m, --mac ADDR      MAC in any common format (aa-bb-cc-dd-ee-ff, aabb.ccdd.eeff)
+
+OPTIONS
+      --scan          nmap top-200 TCP ports + light service detection on the IP
+      --trace         traceroute to the IP (hop list in JSON)
+      --tls           read the TLS certificate on IP:443
+      --raw           include raw whois text in the report
+      --discover      scan local /24s with nmap for the given MAC
+      --no-prompt     never prompt (requires --ip and/or --mac)
+      --no-save       do not write a report file
+  -o, --out FILE      write the JSON report to FILE
+      --compact       one-line JSON instead of pretty-printed
+  -q, --quiet         no human summary on stderr
+      --install       install jq/curl/nmap/dig/whois/traceroute/geoip/ieee-data
+  -h, --help          this help
+
+ENV
+  GOOGLE_GEOLOCATION_API_KEY   enables Wi-Fi BSSID geolocation (optional)
+
+OUTPUT
+  JSON on stdout. Reports are also saved under
+  ~/device-reports/, with latest.json kept up to date.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# arguments
+# ---------------------------------------------------------------------------
+IP=""; MAC=""; DO_SCAN=0; DO_DISCOVER=0; DO_PROMPT=1; DO_SAVE=1
+DO_TRACE=0; DO_TLS=0; DO_RAW=0
+OUT=""; COMPACT=0; QUIET=0; DO_INSTALL=0
+
+need_val() { [[ $# -ge 2 && -n "$2" ]] || die "$1 requires a value"; }
+
+while (($#)); do
+  case "$1" in
+    -i|--ip)      need_val "$@"; IP="$2"; shift 2 ;;
+    -m|--mac)     need_val "$@"; MAC="$2"; shift 2 ;;
+    --scan)       DO_SCAN=1; shift ;;
+    --trace)      DO_TRACE=1; shift ;;
+    --tls)        DO_TLS=1; shift ;;
+    --raw)        DO_RAW=1; shift ;;
+    --discover)   DO_DISCOVER=1; shift ;;
+    --no-prompt)  DO_PROMPT=0; shift ;;
+    --no-save)    DO_SAVE=0; shift ;;
+    -o|--out)     need_val "$@"; OUT="$2"; shift 2 ;;
+    --compact)    COMPACT=1; shift ;;
+    -q|--quiet)   QUIET=1; shift ;;
+    --install)    DO_INSTALL=1; shift ;;
+    -h|--help)    usage; exit 0 ;;
+    *)            die "unknown argument: $1 (see --help)" ;;
+  esac
+done
+
+# ---------------------------------------------------------------------------
+# dependencies
+# ---------------------------------------------------------------------------
+if ((DO_INSTALL)); then
+  pkgs=()
+  have jq      || pkgs+=(jq)
+  have curl    || pkgs+=(curl)
+  have python3 || pkgs+=(python3)
+  have nmap    || pkgs+=(nmap)
+  have dig     || pkgs+=(dnsutils)
+  have whois   || pkgs+=(whois)
+  have traceroute || pkgs+=(traceroute)
+  have geoiplookup || pkgs+=(geoip-bin)
+  have openssl || pkgs+=(openssl)
+  [[ -r /usr/share/ieee-data/oui.txt ]] || pkgs+=(ieee-data)
+  if ((${#pkgs[@]})); then
+    have apt-get || die "automatic install needs apt-get; install manually: ${pkgs[*]}"
+    info "installing: ${pkgs[*]}"
+    if ((EUID == 0)); then
+      apt-get update && apt-get install -y "${pkgs[@]}" || die "package installation failed"
+    elif have pkexec && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+      # One polkit prompt for both commands; works from the desktop launcher.
+      pkexec sh -c 'apt-get update && apt-get install -y "$@"' sh "${pkgs[@]}" \
+        || die "package installation failed (pkexec cancelled or no polkit agent)"
+    else
+      sudo apt-get update && sudo apt-get install -y "${pkgs[@]}" \
+        || die "package installation failed"
+    fi
+  else
+    info "all dependencies already installed"
+  fi
+fi
+
+if ((DO_INSTALL)) && [[ -z "$IP" && -z "$MAC" ]]; then
+  info "dependencies ready"
+  exit 0
+fi
+
+have jq      || die "jq is required (sudo apt install jq)"
+have curl    || die "curl is required (sudo apt install curl)"
+have python3 || die "python3 is required (sudo apt install python3)"
+
+# ---------------------------------------------------------------------------
+# interactive input
+# ---------------------------------------------------------------------------
+trim() { printf '%s' "$1" | tr -d '[:space:]'; }
+IP=$(trim "$IP"); MAC=$(trim "$MAC")
+
+if ((DO_PROMPT)) && [[ -z "$IP" && -z "$MAC" ]]; then
+  [[ -t 0 ]] || die "no --ip/--mac given and stdin is not a terminal"
+  say ""
+  say "${C_BOLD}device-radar${C_RESET} ${C_DIM}v$VERSION${C_RESET}"
+  say "${C_DIM}Leave a field blank to skip it.${C_RESET}"
+  say ""
+  read -r -p "Public IP address : " IP || true
+  read -r -p "MAC address      : " MAC || true
+  IP=$(trim "$IP"); MAC=$(trim "$MAC")
+fi
+
+[[ -n "$IP" || -n "$MAC" ]] || die "provide an IP, a MAC, or both (see --help)"
+
+# ---------------------------------------------------------------------------
+# validation
+# ---------------------------------------------------------------------------
+ip_meta=null
+if [[ -n "$IP" ]]; then
+  ip_meta=$(python3 - "$IP" <<'PY'
+import ipaddress, json, sys
+raw = sys.argv[1]
+try:
+    a = ipaddress.ip_address(raw)
+except ValueError as e:
+    print(json.dumps({"valid": False, "error": str(e)}))
+    raise SystemExit(0)
+cgnat = a.version == 4 and a in ipaddress.ip_network("100.64.0.0/10")
+if a.is_global:        scope = "global"
+elif cgnat:            scope = "cgnat"
+elif a.is_loopback:    scope = "loopback"
+elif a.is_link_local:  scope = "link-local"
+elif a.is_multicast:   scope = "multicast"
+elif a.is_private:     scope = "private"
+elif a.is_reserved:    scope = "reserved"
+else:                  scope = "special"
+print(json.dumps({
+    "valid": True,
+    "version": a.version,
+    "compressed": a.compressed,
+    "exploded": a.exploded if a.version == 6 else None,
+    "scope": scope,
+    "is_global": a.is_global,
+    "is_private": a.is_private,
+    "is_cgnat": cgnat,
+    "is_loopback": a.is_loopback,
+    "is_link_local": a.is_link_local,
+    "is_multicast": a.is_multicast,
+    "reverse_pointer": a.reverse_pointer,
+}))
+PY
+)
+  if [[ $(jq -r '.valid' <<<"$ip_meta") != "true" ]]; then
+    if [[ -n "$MAC" ]]; then
+      warn "ignoring invalid IP '$IP': $(jq -r '.error' <<<"$ip_meta")"
+      IP=""
+    else
+      die "invalid IP '$IP': $(jq -r '.error' <<<"$ip_meta")"
+    fi
+  fi
+fi
+
+mac_hex=""
+if [[ -n "$MAC" ]]; then
+  mac_hex=$(printf '%s' "$MAC" | tr -cd '0-9A-Fa-f' | tr 'a-f' 'A-F')
+  if [[ ${#mac_hex} -ne 12 ]]; then
+    if [[ -n "$IP" ]]; then
+      warn "ignoring invalid MAC '$MAC' (need 12 hex digits)"
+      MAC=""
+    else
+      die "invalid MAC '$MAC' (need 12 hex digits, e.g. 00:1A:2B:3C:4D:5E)"
+    fi
+  fi
+fi
+
+IP_DISPLAY="${IP:-none}"
+MAC_DISPLAY="${MAC:-none}"
+
+# ---------------------------------------------------------------------------
+# scratch space
+# ---------------------------------------------------------------------------
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/device-radar.XXXXXX")
+cleanup() { rm -rf "$tmp"; }
+trap cleanup EXIT
+
+# ---------------------------------------------------------------------------
+# IP collection
+# ---------------------------------------------------------------------------
+fetch_json() { # fetch_json <name> <url>
+  local name="$1" url="$2" err
+  if ! curl -fsSL --max-time 12 --retry 1 --retry-delay 1 \
+        -H 'Accept: application/json' -A "$TOOL/$VERSION" \
+        "$url" -o "$tmp/$name.json" 2>"$tmp/$name.err"; then
+    err=$(head -c 300 "$tmp/$name.err" 2>/dev/null | tr '\n' ' ')
+    jq -n --arg e "${err:-request failed}" '{error: $e}' > "$tmp/$name.json"
+  elif ! jq -e . "$tmp/$name.json" >/dev/null 2>&1; then
+    echo '{"error":"endpoint returned invalid JSON"}' > "$tmp/$name.json"
+  fi
+}
+
+rdap_abuse_emails='[]'
+ipinfo_json=null; ipapi_json=null; ipwho_json=null; rdap_json=null
+rdns_json='[]'; geo_sources='[]'; consensus=null; scan_json=null
+whois_json=null; offline_geoip=null; trace_json=null; tls_json=null
+
+if [[ -n "$IP" ]]; then
+  info "querying IP $IP (geolocation, network, RDAP, PTR)"
+
+  fetch_json ipinfo "https://ipinfo.io/${IP}/json" &
+  fetch_json ipapi  "http://ip-api.com/json/${IP}?fields=status,message,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,asname,reverse,mobile,proxy,hosting,query" &
+  fetch_json ipwho  "https://ipwho.is/${IP}" &
+  fetch_json rdap   "https://rdap.arin.net/registry/ip/${IP}" &
+  if have dig; then
+    dig +short -x "$IP" >"$tmp/rdns.txt" 2>/dev/null &
+  else
+    : >"$tmp/rdns.txt"
+  fi
+  if have whois; then
+    timeout 15 whois "$IP" >"$tmp/whois.txt" 2>/dev/null &
+  else
+    : >"$tmp/whois.txt"
+  fi
+  wait
+
+  ipinfo_json=$(jq -c . "$tmp/ipinfo.json" 2>/dev/null || echo null)
+  ipapi_json=$(jq -c . "$tmp/ipapi.json" 2>/dev/null || echo null)
+  ipwho_json=$(jq -c . "$tmp/ipwho.json" 2>/dev/null || echo null)
+
+  rdap_json=$(jq -c '
+    if .error then {error: .error}
+    else {
+      handle, name, type, country, startAddress, endAddress, ipVersion, parentHandle,
+      abuse_emails: ([.. | objects | select((.roles? // []) | index("abuse"))
+                      | .vcardArray[1][]? | select(.[0] == "email") | .[3]] | unique)
+    } end' "$tmp/rdap.json" 2>/dev/null || echo null)
+
+  rdns_json=$(jq -R -s '
+    split("\n") | map(select(length > 0) | sub("\\.$"; ""))' "$tmp/rdns.txt" 2>/dev/null || echo '[]')
+
+  # --- registry whois, parsed into clean fields ---------------------------
+  if [[ -s "$tmp/whois.txt" ]]; then
+    whois_json=$(python3 - "$tmp/whois.txt" "$([[ $DO_RAW -eq 1 ]] && echo 1 || echo 0)" <<'PY'
+import json, re, sys
+
+text = open(sys.argv[1], errors="ignore").read()
+want_raw = len(sys.argv) > 2 and sys.argv[2] == "1"
+fields = {}
+multi = {k: [] for k in ("descr", "abuse-mailbox", "e-mail", "origin", "route",
+                         "route6", "remarks", "mnt-by", "admin-c", "tech-c")}
+registry = None
+
+# normalise ARIN's CamelCase / smushed keys onto the RIPE/APNIC vocabulary
+aliases = {
+    "netrange": "inetnum", "cidr": "route", "organization": "org-name",
+    "orgname": "org-name", "orgabuseemail": "abuse-mailbox",
+    "orgabusehandle": "abuse-c", "orgtechemail": "e-mail",
+    "orgtechhandle": "tech-c", "orgadminhandle": "admin-c",
+    "regdate": "created", "updated": "last-modified", "originas": "origin",
+}
+
+for line in text.splitlines():
+    stripped = line.strip()
+    if not stripped:
+        continue
+    if stripped.startswith("%"):
+        m = re.search(r"\[(whois\.[a-z0-9.-]+)\]", stripped)
+        if m and registry is None:
+            registry = m.group(1)
+        continue
+    if stripped.startswith("#") or ":" not in line:
+        continue
+    key, value = line.split(":", 1)
+    key, value = key.strip().lower(), value.strip()
+    if not key or not value:
+        continue
+    key = aliases.get(key, key)
+    if key == "route":
+        for part in value.split(","):
+            part = part.strip()
+            if part and part not in multi["route"]:
+                multi["route"].append(part)
+        continue
+    if key in multi:
+        if value not in multi[key]:
+            multi[key].append(value)
+    elif key not in fields:
+        fields[key] = value
+
+def get(key):
+    return fields.get(key) or None
+
+out = {
+    "registry": registry,
+    "range": get("inetnum") or get("inet6num"),
+    "netname": get("netname"),
+    "description": multi["descr"][:8] or None,
+    "country": get("country"),
+    "org": get("org-name") or get("org"),
+    "status": get("status"),
+    "source": get("source"),
+    "created": get("created"),
+    "last_modified": get("last-modified"),
+    "abuse_mailbox": multi["abuse-mailbox"] or None,
+    "emails": multi["e-mail"] or None,
+    "origin_asn": multi["origin"] or None,
+    "routes": multi["route"] or None,
+    "admin_contacts": multi["admin-c"] or None,
+    "tech_contacts": multi["tech-c"] or None,
+    "maintainers": multi["mnt-by"] or None,
+}
+out = {k: v for k, v in out.items() if v not in (None, [], "")}
+if want_raw:
+    out["raw"] = text[:30000]
+print(json.dumps(out))
+PY
+)
+    [[ "$whois_json" == "{}" ]] && whois_json=null
+  fi
+
+  # --- optional offline GeoIP database -----------------------------------
+  if have geoiplookup; then
+    geo_line=$(timeout 5 geoiplookup "$IP" 2>/dev/null | head -1) || geo_line=""
+    if [[ -n "$geo_line" ]]; then
+      offline_geoip=$(jq -n --arg raw "$geo_line" '{
+        raw: $raw,
+        country: ($raw | sub("^GeoIP [^:]+: "; "") | split(",")[0])
+      }')
+    fi
+  fi
+
+  # --- optional traceroute ------------------------------------------------
+  if ((DO_TRACE)); then
+    if have traceroute; then
+      info "tracing route to $IP"
+      timeout 75 traceroute -n -q 1 -w 2 -m 20 "$IP" 2>/dev/null \
+        | python3 -c '
+import json, re, sys
+
+hops = []
+for line in sys.stdin:
+    m = re.match(r"\s*(\d+)\s+(.*)", line)
+    if not m:
+        continue
+    ttl, rest = int(m.group(1)), m.group(2).strip()
+    ip = re.search(r"(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]{3,})", rest)
+    rtt = re.search(r"([\d.]+)\s*ms", rest)
+    hops.append({
+        "ttl": ttl,
+        "ip": ip.group(1) if ip else None,
+        "rtt_ms": float(rtt.group(1)) if rtt else None,
+        "timeout": rest.startswith("*"),
+    })
+print(json.dumps({
+    "tool": "traceroute",
+    "hops": hops,
+    "hops_count": len(hops),
+    "reached": bool(hops and hops[-1]["ip"] and not hops[-1]["timeout"]),
+}))
+' >"$tmp/trace.json" || echo '{"error":"traceroute failed"}' >"$tmp/trace.json"
+      trace_json=$(jq -c . "$tmp/trace.json" 2>/dev/null || echo null)
+    else
+      warn "traceroute not installed; skipping --trace"
+      trace_json='{"error":"traceroute not installed"}'
+    fi
+  fi
+
+  # --- optional TLS certificate ------------------------------------------
+  if ((DO_TLS)); then
+    if have openssl; then
+      info "reading TLS certificate on $IP:443"
+      sni=$(jq -r '.[0] // empty' <<<"$rdns_json" 2>/dev/null) || sni=""
+      [[ -n "$sni" ]] || sni="$IP"
+      connect="$IP"
+      [[ "$IP" == *:* ]] && connect="[$IP]"
+      timeout 15 openssl s_client -connect "${connect}:443" -servername "$sni" \
+        -showcerts </dev/null 2>/dev/null \
+        | openssl x509 -noout -subject -issuer -dates -ext subjectAltName 2>/dev/null \
+        | python3 -c '
+import json, re, sys
+
+text = sys.stdin.read()
+out = {"sni": sys.argv[1], "port": 443}
+for line in text.splitlines():
+    if line.startswith("subject="):
+        out["subject"] = line.split("=", 1)[1].strip()
+    elif line.startswith("issuer="):
+        out["issuer"] = line.split("=", 1)[1].strip()
+    elif line.startswith("notBefore="):
+        out["not_before"] = line.split("=", 1)[1].strip()
+    elif line.startswith("notAfter="):
+        out["not_after"] = line.split("=", 1)[1].strip()
+san = sorted(set(re.findall(r"DNS:([^,\s]+)", text)))
+if san:
+    out["san"] = san
+print(json.dumps(out if "subject" in out else {"error": "no certificate returned on 443"}))
+' "$sni" >"$tmp/tls.json" || true
+      tls_json=$(jq -c . "$tmp/tls.json" 2>/dev/null || echo null)
+      [[ -z "$tls_json" || "$tls_json" == "null" ]] && tls_json='{"error":"no TLS certificate retrieved on port 443"}'
+    else
+      warn "openssl not installed; skipping --tls"
+      tls_json='{"error":"openssl not installed"}'
+    fi
+  fi
+
+  geo_sources=$(jq -n --argjson a "$ipinfo_json" --argjson b "$ipapi_json" --argjson c "$ipwho_json" '
+    [
+      { source: "ipinfo",
+        lat: (try ((($a.loc // "") | split(",")[0]) | tonumber) catch null),
+        lon: (try ((($a.loc // "") | split(",")[1]) | tonumber) catch null),
+        city: ($a.city // null), region: ($a.region // null),
+        country: ($a.country // null), country_code: ($a.country // null) },
+      { source: "ip-api",
+        lat: ($b.lat // null), lon: ($b.lon // null),
+        city: ($b.city // null), region: ($b.regionName // null),
+        country: ($b.country // null), country_code: ($b.countryCode // null) },
+      { source: "ipwho.is",
+        lat: ($c.latitude // null), lon: ($c.longitude // null),
+        city: ($c.city // null), region: ($c.region // null),
+        country: ($c.country // null), country_code: ($c.country_code // null) }
+    ]')
+
+  consensus=$(jq -n \
+    --argjson sources "$geo_sources" \
+    --argjson a "$ipinfo_json" --argjson b "$ipapi_json" --argjson c "$ipwho_json" '
+    ($sources | map(select((.lat | type) == "number" and (.lon | type) == "number"))) as $pts |
+    if ($pts | length) == 0 then
+      { source_count: 0, lat: null, lon: null,
+        city: ($b.city // $a.city // $c.city // null),
+        region: ($b.regionName // $a.region // $c.region // null),
+        country: ($b.country // $a.country // $c.country // null),
+        country_code: ($b.countryCode // $a.country // $c.country_code // null),
+        timezone: ($b.timezone // $a.timezone // $c.timezone.id // null),
+        postal: ($b.zip // $a.postal // $c.postal // null),
+        max_pairwise_km: null,
+        accuracy: "unknown - no source returned coordinates" }
+    else
+      { source_count: ($pts | length),
+        lat: (($pts | map(.lat) | sort) | .[(length / 2 | floor)]),
+        lon: (($pts | map(.lon) | sort) | .[(length / 2 | floor)]),
+        city: ($b.city // $a.city // $c.city // null),
+        region: ($b.regionName // $a.region // $c.region // null),
+        country: ($b.country // $a.country // $c.country // null),
+        country_code: ($b.countryCode // $a.country // $c.country_code // null),
+        timezone: ($b.timezone // $a.timezone // $c.timezone.id // null),
+        postal: ($b.zip // $a.postal // $c.postal // null),
+        max_pairwise_km: null,
+        accuracy: "city-level at best; ISP/carrier egress location, not a GPS fix" }
+    end')
+
+  # pairwise spread between sources (haversine), computed in python
+  consensus=$(python3 - "$consensus" "$geo_sources" <<'PY'
+import json, math, sys
+
+out = json.loads(sys.argv[1])
+sources = json.loads(sys.argv[2])
+pts = [s for s in sources
+       if isinstance(s.get("lat"), (int, float)) and isinstance(s.get("lon"), (int, float))]
+
+def haversine(a, b):
+    r = 6371.0088
+    p1, p2 = math.radians(a[0]), math.radians(b[0])
+    dl = math.radians(b[1] - a[1])
+    h = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(h))
+
+spread = max(
+    (haversine((p["lat"], p["lon"]), (q["lat"], q["lon"]))
+     for i, p in enumerate(pts) for q in pts[i + 1:]),
+    default=0.0,
+)
+out["max_pairwise_km"] = round(spread, 2) if pts else None
+print(json.dumps(out))
+PY
+)
+
+  if ((DO_SCAN)); then
+    if have nmap; then
+      info "nmap scanning $IP (top 200 TCP, light version detection)"
+      nmap -Pn -sT -T4 --max-retries 1 --host-timeout 120s \
+           --top-ports 200 -sV --version-light -oG - "$IP" 2>"$tmp/nmap.err" \
+        | python3 -c '
+import json, sys
+status = None
+ports = []
+for line in sys.stdin:
+    if "\tStatus:" in line:
+        status = line.split("\tStatus:", 1)[1].strip()
+    if "\tPorts:" in line:
+        body = line.split("\tPorts:", 1)[1].strip()
+        for rec in body.split(", "):
+            f = rec.split("/")
+            if len(f) >= 5:
+                ports.append({
+                    "port": int(f[0]) if f[0].isdigit() else f[0],
+                    "state": f[1], "proto": f[2],
+                    "owner": f[3] or None, "service": f[4] or None,
+                    "version": f[5] if len(f) > 5 and f[5] else None,
+                })
+print(json.dumps({"status": status, "ports": ports}))
+' > "$tmp/scan.json" || echo '{"error":"scan failed"}' > "$tmp/scan.json"
+      scan_json=$(jq -c . "$tmp/scan.json" 2>/dev/null || echo null)
+    else
+      warn "nmap not installed; skipping --scan"
+      scan_json='{"error":"nmap not installed"}'
+    fi
+  fi
+
+  rdap_abuse_emails=$(jq -c '(.abuse_emails // [])' <<<"$rdap_json" 2>/dev/null || echo '[]')
+fi
+
+# ---------------------------------------------------------------------------
+# MAC collection
+# ---------------------------------------------------------------------------
+mac_norm=""; mac_section=null
+vendor=""; vendor_source=""
+
+if [[ -n "$MAC" ]]; then
+  mac_norm="${mac_hex:0:2}:${mac_hex:2:2}:${mac_hex:4:2}:${mac_hex:6:2}:${mac_hex:8:2}:${mac_hex:10:2}"
+  oui="${mac_hex:0:6}"
+  first_octet=$((16#${mac_hex:0:2}))
+  multicast=$(( first_octet & 1 ))
+  local_admin=$(( (first_octet >> 1) & 1 ))
+
+  info "looking up MAC $mac_norm"
+
+  if [[ $local_admin -eq 0 ]]; then
+    if have nmap && [[ -r /usr/share/nmap/nmap-mac-prefixes ]]; then
+      vendor=$(awk -v o="$oui" 'toupper($1) == o { $1=""; sub(/^ +/, ""); print; exit }' \
+               /usr/share/nmap/nmap-mac-prefixes)
+      [[ -n "$vendor" ]] && vendor_source="nmap-mac-prefixes"
+    fi
+    if [[ -z "$vendor" && -r /usr/share/ieee-data/oui.txt ]]; then
+      pat="${mac_hex:0:2}-${mac_hex:2:2}-${mac_hex:4:2}"
+      vendor=$(grep -i -m1 "^${pat}" /usr/share/ieee-data/oui.txt 2>/dev/null \
+               | sed -E 's/^[^(]*\(hex\)[[:space:]]*//')
+      [[ -n "$vendor" ]] && vendor_source="ieee-oui"
+    fi
+    if [[ -z "$vendor" ]]; then
+      vendor=$(curl -fsSL --max-time 6 -A "$TOOL/$VERSION" \
+               "https://api.maclookup.app/v2/macs/${mac_hex}" 2>/dev/null \
+               | jq -r 'select(.found == true) | .company // empty' 2>/dev/null)
+      [[ -n "$vendor" ]] && vendor_source="maclookup.app"
+    fi
+    if [[ -z "$vendor" ]]; then
+      vendor=$(curl -fsSL --max-time 6 -A "$TOOL/$VERSION" \
+               "https://api.macvendors.com/${mac_norm}" 2>/dev/null)
+      [[ -n "$vendor" ]] && vendor_source="macvendors.com"
+    fi
+  else
+    vendor_source="skipped (locally administered / randomized MAC)"
+  fi
+
+  # ARP / neighbour table
+  {
+    ip neigh show 2>/dev/null
+    arp -an 2>/dev/null
+  } | grep -i -- "$mac_norm" >"$tmp/presence.txt" 2>/dev/null || true
+
+  presence=$(python3 - "$mac_hex" "$tmp/presence.txt" <<'PY'
+import json, re, sys
+mac_hex = sys.argv[1].lower()
+ipv4 = re.compile(r'\b(\d{1,3}(?:\.\d{1,3}){3})\b')
+dev  = re.compile(r'\bdev\s+(\S+)')
+state = re.compile(r'\b(REACHABLE|STALE|DELAY|PROBE|FAILED|INCOMPLETE|PERMANENT|NOARP)\b')
+out = []
+try:
+    lines = open(sys.argv[2], errors="ignore").read().splitlines()
+except OSError:
+    lines = []
+for line in lines:
+    compact = line.lower().replace(":", "").replace("-", "")
+    if mac_hex not in compact:
+        continue
+    m = ipv4.search(line)
+    if not m:
+        continue
+    entry = {"ip": m.group(1), "state": None, "interface": None,
+             "source": "arp" if line.startswith("?") else "ip-neigh"}
+    if (s := state.search(line)):
+        entry["state"] = s.group(1)
+    if (d := dev.search(line)):
+        entry["interface"] = d.group(1)
+    elif " on " in line:
+        entry["interface"] = line.split(" on ", 1)[1].split()[0]
+    out.append(entry)
+print(json.dumps(out))
+PY
+)
+
+  # DHCP lease files (read what the user can read)
+  lease_files='[]'
+  for lf in /var/lib/misc/dnsmasq.leases /var/lib/NetworkManager/*.lease /var/lib/dhcp/dhcpd.leases; do
+    [[ -r "$lf" ]] || continue
+    if grep -qi -- "$mac_norm" "$lf" 2>/dev/null; then
+      lease_files=$(jq -c --arg f "$lf" '. + [$f]' <<<"$lease_files")
+    fi
+  done
+
+  # optional BSSID geolocation (Google keys the database; needs an API key)
+  bssid_geo=null
+  if [[ -n "${GOOGLE_GEOLOCATION_API_KEY:-}" && $local_admin -eq 0 ]]; then
+    info "BSSID geolocation via Google Geolocation API"
+    resp=$(curl -fsSL --max-time 8 \
+      "https://www.googleapis.com/geolocation/v1/geolocate?key=${GOOGLE_GEOLOCATION_API_KEY}" \
+      -H 'Content-Type: application/json' \
+      -d "{\"considerIp\":false,\"wifiAccessPoints\":[{\"macAddress\":\"${mac_norm}\"}]}" 2>/dev/null) || resp=""
+    if [[ -n "$resp" ]] && jq -e '.location' >/dev/null 2>&1 <<<"$resp"; then
+      bssid_geo=$(jq -c '{lat: .location.lat, lon: .location.lng, accuracy_m: .accuracy, source: "google-geolocation"}' <<<"$resp")
+    else
+      bssid_geo='{"error":"no result (BSSID not in database, or API key/permission issue)"}'
+    fi
+  fi
+
+  # optional LAN discovery for the MAC
+  discovery=null
+  if ((DO_DISCOVER)); then
+    if have nmap; then
+      info "discovering $mac_norm on local networks"
+      nets=$(ip -4 -o addr show scope global 2>/dev/null \
+             | awk '{print $2"|"$4}' \
+             | grep -E '\|(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' || true)
+      scanned='[]'; matches='[]'; skipped='[]'; seen=0
+      while IFS='|' read -r iface cidr; do
+        [[ -n "${cidr:-}" ]] || continue
+        pfx=${cidr#*/}
+        if [[ "$pfx" =~ ^[0-9]+$ ]] && ((pfx < 24)); then
+          skipped=$(jq -c --arg i "$iface" --arg c "$cidr" '. + [{interface:$i, cidr:$c, reason:"prefix too large to sweep safely"}]' <<<"$skipped")
+          continue
+        fi
+        out=$(nmap -sn --max-retries 1 --host-timeout 20s -oG - "$cidr" 2>/dev/null) || continue
+        scanned=$(jq -c --arg i "$iface" --arg c "$cidr" '. + [{interface:$i, cidr:$c}]' <<<"$scanned")
+        parsed=$(printf '%s\n' "$out" | python3 -c '
+import json, re, sys
+target = sys.argv[1].lower()
+hosts, cur = [], None
+for line in sys.stdin:
+    m = re.match(r"Host:\s+(\S+)\s+\(([^)]*)\)", line)
+    if m:
+        cur = {"ip": m.group(1), "hostname": m.group(2) or None}
+        hosts.append(cur)
+        continue
+    m = re.search(r"MAC Address:\s+([0-9A-Fa-f:]{17})\s*(?:\((.*)\))?", line)
+    if m and hosts:
+        hosts[-1]["mac"] = m.group(1).upper()
+        hosts[-1]["vendor"] = m.group(2)
+print(json.dumps({
+    "hosts_seen": len(hosts),
+    "matches": [h for h in hosts if (h.get("mac") or "").lower() == target],
+}))
+' "$mac_norm")
+        seen=$(( seen + $(jq -r '.hosts_seen' <<<"$parsed") ))
+        matches=$(jq -c --argjson m "$(jq -c '.matches' <<<"$parsed")" '. + $m' <<<"$matches")
+      done <<<"$nets"
+      discovery=$(jq -n --argjson scanned "$scanned" --argjson matches "$matches" \
+                       --argjson skipped "$skipped" --argjson seen "$seen" \
+                       '{scanned: $scanned, hosts_seen: $seen, matches: $matches, skipped: $skipped}')
+    else
+      warn "nmap not installed; skipping --discover"
+      discovery='{"error":"nmap not installed"}'
+    fi
+  fi
+
+  mac_section=$(jq -n \
+    --arg input "$MAC" \
+    --arg normalized "$mac_norm" \
+    --arg oui "$oui" \
+    --arg vendor "$vendor" \
+    --arg vendor_source "$vendor_source" \
+    --argjson multicast "$([[ $multicast -eq 1 ]] && echo true || echo false)" \
+    --argjson local_admin "$([[ $local_admin -eq 1 ]] && echo true || echo false)" \
+    --argjson presence "$presence" \
+    --argjson lease_files "$lease_files" \
+    --argjson bssid_geo "$bssid_geo" \
+    --argjson discovery "${discovery:-null}" \
+    --argjson randomized_hint "$([[ $local_admin -eq 1 ]] && echo true || echo false)" \
+    '{
+      input: $input,
+      normalized: $normalized,
+      oui: $oui,
+      vendor: (if $vendor == "" then null else $vendor end),
+      vendor_source: $vendor_source,
+      flags: {
+        multicast: $multicast,
+        locally_administered: $local_admin,
+        universal: ($local_admin | not),
+        randomized_likely: $randomized_hint
+      },
+      lookup_urls: [
+        "https://maclookup.app/search/\($normalized | gsub(":"; ""))",
+        "https://www.macvendors.com/\($normalized)"
+      ],
+      local_presence: {
+        arp_entries: $presence,
+        dhcp_lease_files: $lease_files,
+        on_this_lan: (($presence | length) > 0)
+      },
+      bssid_geolocation: $bssid_geo,
+      lan_discovery: $discovery
+    }')
+fi
+
+# ---------------------------------------------------------------------------
+# build IP section
+# ---------------------------------------------------------------------------
+ip_section=null
+if [[ -n "$IP" ]]; then
+  ip_section=$(jq -n \
+    --arg input "$IP" \
+    --argjson meta "$ip_meta" \
+    --argjson geo "$consensus" \
+    --argjson sources "$geo_sources" \
+    --argjson rdns "$rdns_json" \
+    --argjson rdap "$rdap_json" \
+    --argjson scan "$scan_json" \
+    --argjson whois "$whois_json" \
+    --argjson offline "$offline_geoip" \
+    --argjson trace "$trace_json" \
+    --argjson tls "$tls_json" \
+    --argjson a "$ipinfo_json" --argjson b "$ipapi_json" --argjson c "$ipwho_json" \
+    '{
+      input: $input,
+      normalized: $meta.compressed,
+      version: $meta.version,
+      scope: $meta.scope,
+      is_global: $meta.is_global,
+      is_private: $meta.is_private,
+      is_cgnat: $meta.is_cgnat,
+      reverse_dns: $rdns,
+      geolocation: {
+        consensus: $geo,
+        sources: $sources,
+        disclaimer: "IP geolocation is approximate (city/ISP level), never a street address or GPS fix."
+      },
+      network: {
+        asn: ($b.as // $a.asn // $c.connection.asn // null),
+        asn_name: ($b.asname // null),
+        org: ($b.org // $a.org // $c.connection.org // null),
+        isp: ($b.isp // $c.connection.isp // null),
+        domain: ($c.connection.domain // null),
+        is_mobile: ($b.mobile // null),
+        is_proxy: ($b.proxy // null),
+        is_hosting: ($b.hosting // null),
+        timezone: ($b.timezone // $a.timezone // $c.timezone.id // null),
+        postal: ($b.zip // $a.postal // $c.postal // null),
+        country_code: ($b.countryCode // $c.country_code // null),
+        latitude: ($geo.lat // null),
+        longitude: ($geo.lon // null)
+      },
+      whois: $whois,
+      offline_geoip: $offline,
+      traceroute: $trace,
+      tls: $tls,
+      rdap: $rdap,
+      scan: $scan,
+      raw: {
+        ipinfo: $a,
+        ip_api: $b,
+        ipwho: $c
+      }
+    }')
+fi
+
+# ---------------------------------------------------------------------------
+# correlation between the two identifiers
+# ---------------------------------------------------------------------------
+correlation=null
+if [[ -n "$IP" && -n "$MAC" ]]; then
+  correlation=$(jq -n \
+    --arg ip "$IP" \
+    --argjson ipsec "$ip_section" \
+    --argjson macsec "$mac_section" '
+    ($macsec.local_presence.arp_entries // []) as $entries |
+    {
+      ip_mac_same_host: (($entries | map(select(.ip == $ip)) | length) > 0),
+      ip_seen_locally: (($ipsec.is_private // false) or ($ipsec.is_cgnat // false) or ($ipsec.scope == "link-local")),
+      mac_entries: ($entries | map({ip, interface, state}))
+    }')
+fi
+
+# ---------------------------------------------------------------------------
+# assemble + save
+# ---------------------------------------------------------------------------
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+report=$(jq -n \
+  --arg tool "$TOOL" --arg version "$VERSION" --arg now "$now" \
+  --arg ip "$IP" --arg mac "$mac_norm" \
+  --argjson ipsec "$ip_section" --argjson macsec "$mac_section" \
+  --argjson corr "$correlation" \
+  '{
+    tool: {name: $tool, version: $version},
+    generated_at: $now,
+    input: {ip: (if $ip == "" then null else $ip end),
+            mac: (if $mac == "" then null else $mac end)},
+    ip: $ipsec,
+    mac: $macsec,
+    correlation: $corr,
+    notes: [
+      "IP geolocation is city/ISP-level approximate; VPN/proxy/CGNAT break it.",
+      "A client MAC cannot be geolocated remotely; only Wi-Fi AP BSSIDs can.",
+      "Registry data from whois; nmap/traceroute/openssl are opt-in (--scan/--trace/--tls).",
+      "MAC randomization makes many modern client MACs non-unique ephemeral values.",
+      "Only query devices and hosts you own or are authorised to test."
+    ]
+  }')
+
+mkdir -p "$REPORT_DIR"
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+ip_slug=$(printf '%s' "${IP:-noip}" | tr -c 'A-Za-z0-9._-' '_')
+mac_slug=$(printf '%s' "${mac_hex:-nomac}" | tr -c 'A-Za-z0-9._-' '_')
+report_file="${OUT:-$REPORT_DIR/${ts}_${ip_slug}_${mac_slug}.json}"
+
+if ((DO_SAVE)) || [[ -n "$OUT" ]]; then
+  mkdir -p "$(dirname "$report_file")"
+  if ((COMPACT)); then jq -c . <<<"$report" >"$report_file"; else jq . <<<"$report" >"$report_file"; fi
+  cp -f "$report_file" "$REPORT_DIR/latest.json"
+  [[ -z "$OUT" ]] && info "saved: $report_file"
+fi
+
+# ---------------------------------------------------------------------------
+# human summary (stderr)
+# ---------------------------------------------------------------------------
+if (( ! QUIET )); then
+  say ""
+  jq -r '
+    def dash: if . == null or . == "" then "-" else tostring end;
+    (if .ip then
+      "\($c_b)IP\($r)  \(.ip.input)  [\(.ip.scope)]",
+      "  where   \(.ip.geolocation.consensus.city|dash), \(.ip.geolocation.consensus.region|dash), \(.ip.geolocation.consensus.country|dash)"
+        + "  @ \(.ip.geolocation.consensus.lat|dash), \(.ip.geolocation.consensus.lon|dash)"
+        + "  (±\(.ip.geolocation.consensus.max_pairwise_km|dash) km source spread)",
+      "  network \(.ip.network.asn|dash)  \(.ip.network.org|dash)",
+      "  ptr     \(if (.ip.reverse_dns|length) > 0 then (.ip.reverse_dns|join(", ")) else "-" end)",
+      "  whois   \(.ip.whois.netname // "-")  \(.ip.whois.range // "")  \(.ip.whois.country // "")  abuse: \(.ip.whois.abuse_mailbox[0] // "-")",
+      "  rdap    \(.ip.rdap.name // .ip.rdap.handle // "-")  \(.ip.rdap.startAddress // "") - \(.ip.rdap.endAddress // "")",
+      (if .ip.offline_geoip then "  geoip   \(.ip.offline_geoip.raw)" else empty end),
+      (if .ip.traceroute and (.ip.traceroute.hops|type) == "array" and (.ip.traceroute.hops|length) > 0 then
+         "  route   \(.ip.traceroute.hops_count) hops, destination reached: \(.ip.traceroute.reached)"
+       else empty end),
+      (if .ip.tls and .ip.tls.subject then
+         "  tls     \(.ip.tls.subject)  (valid to \(.ip.tls.not_after // "-"); SNI \(.ip.tls.sni // "-"))"
+       else empty end),
+      (if .ip.scan and (.ip.scan.ports|type) == "array" then
+         "  ports   " + (if (.ip.scan.ports|length) == 0 then "none open (top 200)"
+                        else ([.ip.scan.ports[] | "\(.port)/\(.proto) \(.service // "")"] | join(", ")) end)
+       else empty end)
+    else empty end),
+    (if .mac then
+      "\($c_b)MAC\($r)  \(.mac.normalized)  \(.mac.vendor // "unknown vendor")",
+      "  type    \(if .mac.flags.locally_administered then "locally administered / randomized" else "universal (vendor-issued)" end)"
+        + ", \(if .mac.flags.multicast then "multicast" else "unicast" end)",
+      (if (.mac.local_presence.arp_entries|length) > 0 then
+         "  on LAN  " + ([.mac.local_presence.arp_entries[] | "\(.ip) \(.interface // "") \(.state // "")"] | join("; "))
+       else "  on LAN  not in ARP/neighbour table" end),
+      (if .mac.lan_discovery and (.mac.lan_discovery.matches|type) == "array" then
+         "  sweep   " + (if (.mac.lan_discovery.matches|length) > 0
+                         then "found at " + ([.mac.lan_discovery.matches[].ip] | join(", "))
+                         else "not found (\(.mac.lan_discovery.hosts_seen) hosts seen)" end)
+       else empty end)
+    else empty end),
+    (if .correlation then
+       "\($c_b)match\($r)    ip+mac on the same host: \(.correlation.ip_mac_same_host)"
+     else empty end)
+  ' --arg c_b "$C_BOLD" --arg r "$C_RESET" >&2 <<<"$report"
+  say ""
+fi
+
+# stdout: the JSON
+if ((COMPACT)); then jq -c . <<<"$report"; else jq . <<<"$report"; fi

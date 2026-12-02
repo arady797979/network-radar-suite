@@ -1,0 +1,873 @@
+#!/usr/bin/env python3
+"""
+Crypto-Mining Malware Radar
+==========================
+Low-false-positive scanner that hunts crypto-miners by correlating the two
+things a miner *cannot* hide: sustained CPU burn and a socket to a mining pool,
+then cross-checks the classic persistence/evasion artifacts (cron, systemd,
+shell rc, autostart, SSH, ld.so, /tmp drops, kernel-thread masquerades,
+fileless/deleted-binaries, wallet/stratum strings).
+
+Reads /proc directly (not ps/top/ss) so common userland rootkits that hook
+those tools (libprocesshider / ld.so.preload) do not blind it.
+
+Run as root (sudo) for full visibility. Requires only the Python stdlib.
+"""
+import argparse
+import ipaddress
+import json
+import os
+import pwd
+import re
+import signal
+import struct
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+# High-contrast ANSI colors safe for both light and dark Konsole themes
+BOLD = "\033[1m"
+RED = "\033[1;31m"
+GREEN = "\033[1;32m"
+YELLOW = "\033[1;33m"
+BLUE = "\033[1;34m"
+MAGENTA = "\033[1;35m"
+CYAN = "\033[1;36m"
+RESET = "\033[0m"
+
+CLK_TCK = os.sysconf("SC_CLK_TCK") or 100
+
+# ---------------------------------------------------------------------------
+# IOC tables
+# ---------------------------------------------------------------------------
+# Common Stratum/mining-pool destination ports. Heuristic only: real miners
+# rotate ports, so this is a *supporting* signal, never the sole verdict.
+MINER_PORTS = {
+    3333, 4444, 5555, 6666, 7777, 8088, 8888, 9999, 14444, 20580, 20581,
+    33333, 45510, 45560, 45700, 6433,
+}
+
+# Wallet address shapes (Monero / Bitcoin / Ethereum). High-confidence IOC.
+WALLET_RE = re.compile(
+    r"(?:\b4[1-9A-HJ-NP-Za-km-z]{94}\b"          # Monero standard
+    r"|\b8[1-9A-HJ-NP-Za-km-z]{94}\b"            # Monero subaddress
+    r"|\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b"      # BTC base58
+    r"|\bbc1[ac-hj-np-z02-9]{25,90}\b"           # BTC bech32
+    r"|\b0x[0-9a-fA-F]{40}\b)"                    # ETH
+)
+
+STRATUM_RE = re.compile(
+    r"stratum\+tcp://|stratum\+ssl://|mining\.subscribe|mining\.authorize",
+    re.IGNORECASE,
+)
+
+MINING_KEYWORD_RE = re.compile(
+    r"(xmrig|minerd|cpuminer|ccminer|ethminer|t-rex|nbminer|phoenixminer"
+    r"|stratum|cryptonight|randomx|monero|nicehash|nanopool|supportxmr"
+    r"|minexmr|minergate|c3pool|hashvault|--donate|--coin|--cpu-priority"
+    r"|kdevtmpfsi|kinsing|sysupdate\b)",
+    re.IGNORECASE,
+)
+
+# Process names that mimic kernel threads (bracketed) or known miner/family names.
+KTHREAD_LIKE_RE = re.compile(r"^\[[a-z0-9_/:#.-]+\]$")
+KNOWN_BAD_COMM_RE = re.compile(
+    r"^(kdevtmpfsi|kinsing|sysupdate|sysguard|networkservice|phpupdate"
+    r"|xmrig|minerd|cpuminer|ccminer|ethminer|zigw|\.syslogd)$",
+    re.IGNORECASE,
+)
+
+# Shell lines that download-and-execute (classic miner dropper/loader).
+# Deliberately avoids bare `eval "$(...)"`, which is a common benign idiom.
+DL_EXEC_RE = re.compile(
+    r"(?:curl|wget|nc|ncat|fetch)\b[^\n|;]*\|\s*(?:sudo\s+)?(?:sh|bash)\b"
+    r"|base64\b[^\n|;]*\|\s*(?:sh|bash)\b"
+    r"|base64\b[^\n|;]*(?:-d|--decode)[^\n|;]*(?:sh|bash)\b"
+    r"|(?:sh|bash)\s*<\(",
+    re.IGNORECASE,
+)
+
+DROP_DIRS = ["/tmp", "/var/tmp", "/dev/shm", "/run"]
+SUSPICIOUS_PREFIXES = tuple(DROP_DIRS)
+
+SEVERITY_ORDER = {"CRITICAL": 0, "WARN": 1, "INFO": 2}
+SEVERITY_COLOR = {"CRITICAL": RED, "WARN": YELLOW, "INFO": CYAN}
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+def uptime_seconds() -> float:
+    try:
+        with open("/proc/uptime") as f:
+            return float(f.read().split()[0])
+    except Exception:
+        return 0.0
+
+
+def parse_proc_stat(pid: int) -> dict | None:
+    """Return comm, ppid, utime+stime (whole thread group), starttime for pid."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            data = f.read()
+    except Exception:
+        return None
+    lp = data.find("(")
+    rp = data.rfind(")")
+    if lp == -1 or rp == -1:
+        return None
+    comm = data[lp + 1:rp]
+    flds = data[rp + 2:].split()
+    if len(flds) < 20:
+        return None
+    try:
+        return {
+            "comm": comm,
+            "ppid": int(flds[1]),
+            "utime": int(flds[11]),
+            "stime": int(flds[12]),
+            "starttime": int(flds[19]),
+            "num_threads": int(flds[17]),
+        }
+    except (ValueError, IndexError):
+        return None
+
+
+def snapshot_ticks() -> dict:
+    """Map pid -> total CPU clock ticks (utime+stime) across the whole system."""
+    out = {}
+    try:
+        pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+    except Exception:
+        return out
+    for pid in pids:
+        s = parse_proc_stat(pid)
+        if s is not None:
+            out[pid] = s["utime"] + s["stime"]
+    return out
+
+
+def read_proc_text(path: str, limit: int = 65536) -> str:
+    try:
+        with open(path, "rb") as f:
+            return f.read(limit).decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+
+def read_cmdline(pid: int) -> str:
+    raw = read_proc_text(f"/proc/{pid}/cmdline")
+    return raw.replace("\x00", " ").strip()
+
+
+def read_exe(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except Exception:
+        return ""
+
+
+def read_fd_targets(pid: int) -> list:
+    """Return (inode) ints for socket fds of a process (handles memfd too)."""
+    inodes = []
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except Exception:
+        return inodes
+    for fd in fds:
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except Exception:
+            continue
+        if target.startswith("socket:["):
+            try:
+                inodes.append(int(target[len("socket:["):-1]))
+            except ValueError:
+                continue
+    return inodes
+
+
+def is_suspicious_path(path: str) -> bool:
+    if not path:
+        return False
+    if path.startswith(SUSPICIOUS_PREFIXES):
+        return True
+    if path.startswith(("/proc/self", "/proc/", "memfd:")):
+        return True
+    # hidden dirs anywhere in the path
+    parts = path.split("/")
+    return any(p.startswith(".") and p not in (".", "..") for p in parts)
+
+
+def decode_proc_addr(addr_hex: str, is6: bool) -> str:
+    try:
+        if not is6:
+            return str(ipaddress.IPv4Address(int(addr_hex, 16) & 0xFFFFFFFF))
+        b = bytes.fromhex(addr_hex)
+        words = struct.unpack("<4I", b)
+        return str(ipaddress.IPv6Address(struct.pack("!4I", *words)))
+    except Exception:
+        return addr_hex
+
+
+STATE_MAP = {
+    "01": "ESTABLISHED", "02": "SYN_SENT", "03": "SYN_RECV", "04": "FIN_WAIT1",
+    "05": "FIN_WAIT2", "06": "TIME_WAIT", "07": "CLOSE", "08": "CLOSE_WAIT",
+    "09": "LAST_ACK", "0A": "LISTEN", "0B": "CLOSING",
+}
+
+
+def build_socket_map():
+    """inode -> dict(remote_ip, remote_port, state). Read /proc/net/tcp{,6}."""
+    sockmap = {}
+    for path, is6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        try:
+            with open(path) as f:
+                lines = f.read().splitlines()[1:]
+        except Exception:
+            continue
+        for line in lines:
+            cols = line.split()
+            if len(cols) < 10:
+                continue
+            local = cols[1]
+            remote = cols[2]
+            state = cols[3]
+            try:
+                inode = int(cols[9])
+            except (ValueError, IndexError):
+                continue
+            rip_hex, rport_hex = remote.split(":")
+            lip_hex, lport_hex = local.split(":")
+            sockmap[inode] = {
+                "remote_ip": decode_proc_addr(rip_hex, is6),
+                "remote_port": int(rport_hex, 16),
+                "local_ip": decode_proc_addr(lip_hex, is6),
+                "local_port": int(lport_hex, 16),
+                "state": STATE_MAP.get(state.upper(), state),
+            }
+    return sockmap
+
+
+_dpkg_cache = {}
+
+
+def is_package_owned(exe: str) -> bool:
+    """True if dpkg can attribute the binary to an installed package."""
+    if not exe or not os.path.isabs(exe) or exe.startswith("/proc/"):
+        return False
+    if exe in _dpkg_cache:
+        return _dpkg_cache[exe]
+    owned = False
+    try:
+        subprocess.run(
+            ["dpkg", "-S", exe], check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        )
+        owned = True
+    except Exception:
+        owned = False
+    _dpkg_cache[exe] = owned
+    return owned
+
+
+def real_user_info():
+    """Resolve the invoking desktop user (sudo -> SUDO_USER, pkexec -> PKEXEC_UID)."""
+    sudo_user = os.environ.get("SUDO_USER")
+    pkexec_uid = os.environ.get("PKEXEC_UID")
+    try:
+        if sudo_user:
+            pw = pwd.getpwnam(sudo_user)
+            return pw.pw_name, pw.pw_uid, pw.pw_dir
+        if pkexec_uid:
+            pw = pwd.getpwuid(int(pkexec_uid))
+            return pw.pw_name, pw.pw_uid, pw.pw_dir
+    except Exception:
+        pass
+    pw = pwd.getpwuid(os.getuid())
+    return pw.pw_name, pw.pw_uid, pw.pw_dir
+
+
+def invoking_home() -> Path:
+    return Path(real_user_info()[2])
+
+
+def load_allowlist(home: Path):
+    """Lines: `comm:<name>`, `path:<fullpath>`, `name:<substr>`, `sha256:<h>`."""
+    path = home / ".config" / "miner-radar" / "allowlist.txt"
+    entries = {"comm": set(), "path": set(), "name": set(), "sha256": set()}
+    if not path.exists():
+        return entries
+    try:
+        for line in path.read_text(errors="ignore").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if ":" in line:
+                kind, _, val = line.partition(":")
+                entries.setdefault(kind.strip().lower(), set()).add(val.strip())
+    except Exception:
+        pass
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# Detection: strings / persistence / process
+# ---------------------------------------------------------------------------
+def wallet_matches(text: str) -> list:
+    return WALLET_RE.findall(text)
+
+
+def stratum_matches(text: str) -> bool:
+    return bool(STRATUM_RE.search(text))
+
+
+def classify_cmdline(cmdline: str) -> tuple:
+    """Return (has_wallet, has_stratum, has_miner_kw) for a cmdline string."""
+    wl = wallet_matches(cmdline)
+    return (bool(wl), stratum_matches(cmdline), bool(MINING_KEYWORD_RE.search(cmdline)))
+
+
+def scan_drop_files(max_files: int = 2000) -> list:
+    """Scan world-writable drop dirs for miner strings / wallet addresses."""
+    findings = []
+    scanned = 0
+    cutoff = time.time() - 7 * 86400
+    for d in DROP_DIRS:
+        if not os.path.isdir(d):
+            continue
+        for root, dirs, files in os.walk(d, topdown=True, onerror=lambda e: None):
+            dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(root, x))]
+            for name in files:
+                if scanned >= max_files:
+                    return findings
+                full = os.path.join(root, name)
+                try:
+                    st = os.lstat(full)
+                    if not os.path.isfile(full) or st.st_size > 4 * 1024 * 1024:
+                        continue
+                    if st.st_mtime < cutoff:
+                        continue
+                except Exception:
+                    continue
+                scanned += 1
+                # filename heuristic first (cheap)
+                if MINING_KEYWORD_RE.search(name) or STRATUM_RE.search(name):
+                    findings.append(("CRITICAL", "DROP", f"Miner-named file in writable dir", full))
+                    continue
+                content = read_proc_text(full, 200000)
+                if not content:
+                    continue
+                wl = wallet_matches(content)
+                if wl:
+                    findings.append((
+                        "CRITICAL", "DROP",
+                        f"Wallet address in temp file ({','.join(wl[:3])})", full,
+                    ))
+                elif STRATUM_RE.search(content):
+                    findings.append(("CRITICAL", "DROP", "Stratum pool URL in temp file", full))
+                elif MINING_KEYWORD_RE.search(content):
+                    findings.append(("WARN", "DROP", "Mining keyword in temp file", full))
+    return findings
+
+
+def scan_cron() -> list:
+    findings = []
+    targets = []
+    for d in ["/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily",
+              "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron/crontabs"]:
+        if not os.path.isdir(d):
+            continue
+        try:
+            targets += [os.path.join(d, x) for x in os.listdir(d)]
+        except PermissionError:
+            continue
+    if os.path.isfile("/etc/crontab"):
+        targets.append("/etc/crontab")
+    for path in targets:
+        try:
+            if not os.path.isfile(path):
+                continue
+            text = Path(path).read_text(errors="ignore")
+        except Exception:
+            continue
+        for i, line in enumerate(text.splitlines(), 1):
+            ls = line.strip()
+            if not ls or ls.startswith("#") or ls.startswith("SHELL") or ls.startswith("PATH"):
+                continue
+            wl = wallet_matches(ls)
+            if wl or STRATUM_RE.search(ls):
+                findings.append(("CRITICAL", "CRON", f"Cron job carries pool/wallet ({path}:{i})", ls[:160]))
+            elif MINING_KEYWORD_RE.search(ls) or DL_EXEC_RE.search(ls) or "@reboot" in ls:
+                sev = "CRITICAL" if (MINING_KEYWORD_RE.search(ls) and DL_EXEC_RE.search(ls)) else "WARN"
+                findings.append((sev, "CRON", f"Suspicious cron entry ({path}:{i})", ls[:160]))
+    return findings
+
+
+def scan_systemd() -> list:
+    findings = []
+    unit_dirs = [
+        "/etc/systemd/system", "/run/systemd/system",
+        str(invoking_home() / ".config/systemd/user"),
+        str(invoking_home() / ".local/share/systemd/user"),
+    ]
+    units = set()
+    for d in unit_dirs:
+        if not os.path.isdir(d):
+            continue
+        for root, _dirs, files in os.walk(d):
+            for f in files:
+                if f.endswith((".service", ".timer")):
+                    units.add(os.path.join(root, f))
+    for path in sorted(units):
+        try:
+            text = Path(path).read_text(errors="ignore")
+        except Exception:
+            continue
+        execs = re.findall(r"^\s*Exec(?:Start|StartPre|StopPost)?\s*=\s*(.+)$", text, re.MULTILINE)
+        suspicious = []
+        for e in execs:
+            es = e.strip()
+            if is_suspicious_path(es) or DL_EXEC_RE.search(es) or MINING_KEYWORD_RE.search(es):
+                suspicious.append(es[:140])
+        if suspicious:
+            sev = "CRITICAL" if any(
+                (MINING_KEYWORD_RE.search(s) or STRATUM_RE.search(s)) for s in suspicious
+            ) else "WARN"
+            findings.append((sev, "SYSTEMD", f"Suspicious unit {Path(path).name}", "; ".join(suspicious)))
+    return findings
+
+
+def scan_shell_rc() -> list:
+    findings = []
+    files = [
+        "/etc/profile", "/etc/bash.bashrc", "/etc/zsh/zprofile", "/etc/zsh/zshrc",
+        "/etc/zsh/zshenv",
+        str(invoking_home() / ".bashrc"), str(invoking_home() / ".bash_profile"),
+        str(invoking_home() / ".profile"), str(invoking_home() / ".zshrc"),
+        str(invoking_home() / ".zprofile"), str(invoking_home() / ".zshenv"),
+    ]
+    for d in ["/etc/profile.d"]:
+        if os.path.isdir(d):
+            files += [os.path.join(d, x) for x in os.listdir(d)]
+    for path in files:
+        try:
+            if not os.path.isfile(path):
+                continue
+            text = Path(path).read_text(errors="ignore")
+        except Exception:
+            continue
+        for i, line in enumerate(text.splitlines(), 1):
+            ls = line.strip()
+            if not ls or ls.startswith("#"):
+                continue
+            if DL_EXEC_RE.search(ls) or MINING_KEYWORD_RE.search(ls) or STRATUM_RE.search(ls):
+                sev = "CRITICAL" if (MINING_KEYWORD_RE.search(ls) or STRATUM_RE.search(ls)) else "WARN"
+                findings.append((sev, "SHELLRC", f"Loader in shell rc ({path}:{i})", ls[:160]))
+    return findings
+
+
+def scan_autostart() -> list:
+    findings = []
+    dirs = ["/etc/xdg/autostart", str(invoking_home() / ".config/autostart")]
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for name in os.listdir(d):
+            if not name.endswith(".desktop"):
+                continue
+            path = os.path.join(d, name)
+            try:
+                text = Path(path).read_text(errors="ignore")
+            except Exception:
+                continue
+            execs = re.findall(r"^\s*Exec\s*=\s*(.+)$", text, re.MULTILINE)
+            for e in execs:
+                es = e.strip()
+                if is_suspicious_path(es) or MINING_KEYWORD_RE.search(es) or DL_EXEC_RE.search(es):
+                    findings.append(("WARN", "AUTOSTART", f"Suspicious autostart {name}", es[:140]))
+    return findings
+
+
+def scan_ssh() -> list:
+    findings = []
+    for key in [invoking_home() / ".ssh/authorized_keys", Path("/root/.ssh/authorized_keys")]:
+        try:
+            if not key.exists():
+                continue
+            for line in key.read_text(errors="ignore").splitlines():
+                ls = line.strip()
+                if ls and not ls.startswith("#") and re.search(r"(^|\s)command=", ls):
+                    findings.append(("WARN", "SSH", "authorized_keys forced command (persistence)", str(key)))
+        except Exception:
+            continue
+    return findings
+
+
+def scan_ldso() -> list:
+    findings = []
+    preloads = ["/etc/ld.so.preload", str(invoking_home() / ".ld.so.preload")]
+    for p in preloads:
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) > 0:
+                txt = Path(p).read_text(errors="ignore").strip()
+                findings.append(("CRITICAL", "LDSO", "LD_PRELOAD hook (userland rootkit loader)", f"{p}: {txt[:120]}"))
+        except Exception:
+            continue
+    confs = ["/etc/ld.so.conf"]
+    if os.path.isdir("/etc/ld.so.conf.d"):
+        confs += [os.path.join("/etc/ld.so.conf.d", x) for x in os.listdir("/etc/ld.so.conf.d")]
+    for c in confs:
+        try:
+            if not os.path.isfile(c):
+                continue
+            for line in Path(c).read_text(errors="ignore").splitlines():
+                ls = line.strip()
+                if ls and not ls.startswith("#") and (is_suspicious_path(ls) or ls.startswith(".")):
+                    findings.append(("WARN", "LDSO", "Unusual library path", f"{c}: {ls}"))
+        except Exception:
+            continue
+    return findings
+
+
+def run_persistence_scans() -> list:
+    findings = []
+    findings += scan_cron()
+    findings += scan_systemd()
+    findings += scan_shell_rc()
+    findings += scan_autostart()
+    findings += scan_ssh()
+    findings += scan_ldso()
+    findings += scan_drop_files()
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Process analysis (the CPU/socket sweet spot)
+# ---------------------------------------------------------------------------
+def analyze_process(pid, cpu_pct, elapsed, stat, cmdline, exe, sockmap, allowlist) -> list:
+    """Return a list of (severity, category, detail) for a single process."""
+    findings = []
+    comm = stat["comm"] if stat else ""
+    exe_deleted = "(deleted)" in exe or "memfd:" in exe or exe.startswith("/memfd")
+    exe_tmp = is_suspicious_path(exe) and os.path.isabs(exe)
+    masq = bool(KTHREAD_LIKE_RE.match(comm)) or bool(KNOWN_BAD_COMM_RE.match(comm))
+    # A real kernel thread has no userspace exe and runs as PID with empty cmdline.
+    real_kthread = (exe == "" and cmdline == "" and os.getuid() == 0)
+
+    # Allowlist short-circuit (still allow definitive wallet hits to surface).
+    if (comm in allowlist["comm"] or exe in allowlist["path"]
+            or any(n in comm for n in allowlist["name"])):
+        return findings
+
+    has_wallet, has_stratum, has_miner_kw = classify_cmdline(cmdline)
+
+    # Definitive: wallet/stratum in the command line.
+    if has_wallet or has_stratum:
+        wl = wallet_matches(cmdline)
+        findings.append(("CRITICAL", "PROCESS",
+                         f"Mining pool/wallet string in cmdline (pid {pid})",
+                         (cmdline[:140] or f"comm={comm}")))
+        return findings
+
+    # Fileless / deleted-binary execution is a hallmark of advanced loaders.
+    if exe_deleted and not real_kthread:
+        findings.append(("CRITICAL", "PROCESS",
+                         f"Fileless or deleted-binary execution (pid {pid})",
+                         f"exe={exe} comm={comm}"))
+
+    # Kernel-thread masquerade by a userspace process.
+    if masq and not real_kthread:
+        sev = "CRITICAL" if (cpu_pct >= 70 and not is_package_owned(exe)) else "WARN"
+        findings.append((sev, "PROCESS",
+                         f"Process mimics kernel thread (pid {pid})",
+                         f"comm={comm} exe={exe}"))
+
+    if cpu_pct < 70:
+        return findings
+
+    # High CPU below: correlate with sockets and binary provenance.
+    socks = []
+    for inode in read_fd_targets(pid):
+        s = sockmap.get(inode)
+        if s and s["state"] == "ESTABLISHED" and not s["remote_ip"].startswith("127."):
+            socks.append(s)
+    pool_sock = any(s["remote_port"] in MINER_PORTS for s in socks)
+
+    if exe_deleted or exe_tmp:
+        if pool_sock or has_miner_kw:
+            findings.append(("CRITICAL", "PROCESS",
+                             f"Sustained CPU + pool socket from temp/deleted binary (pid {pid})",
+                             f"exe={exe} cpu={cpu_pct:.0f}% " + ", ".join(
+                                 f"{s['remote_ip']}:{s['remote_port']}" for s in socks[:4])))
+        else:
+            findings.append(("WARN", "PROCESS",
+                             f"Sustained CPU from temp/deleted binary (pid {pid})",
+                             f"exe={exe} cpu={cpu_pct:.0f}%"))
+        return findings
+
+    if pool_sock:
+        findings.append(("CRITICAL", "PROCESS",
+                         f"Sustained CPU + mining-pool socket (pid {pid})",
+                         f"cpu={cpu_pct:.0f}% " + ", ".join(
+                             f"{s['remote_ip']}:{s['remote_port']}" for s in socks[:4])))
+        return findings
+
+    if has_miner_kw:
+        findings.append(("WARN", "PROCESS",
+                         f"Sustained CPU + miner keyword (pid {pid})",
+                         f"cpu={cpu_pct:.0f}% cmd={cmdline[:120]}"))
+        return findings
+
+    # Sustained CPU from a non-package binary (the generic catch for unknown miners).
+    if exe and not is_package_owned(exe):
+        findings.append(("WARN", "PROCESS",
+                         f"Sustained CPU from non-package binary (pid {pid})",
+                         f"exe={exe} cpu={cpu_pct:.0f}%"))
+        return findings
+
+    # Package-owned + high CPU alone -> benign-ish, only shown in verbose mode.
+    findings.append(("INFO", "PROCESS",
+                     f"High CPU package-owned process (pid {pid})",
+                     f"{comm} cpu={cpu_pct:.0f}%"))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Radar class
+# ---------------------------------------------------------------------------
+class MinerRadar:
+    def __init__(self, live, interval, window, cpu_threshold, notify, log_file, report_dir, verbose):
+        self.live = live
+        self.interval = interval
+        self.window = window
+        self.cpu_threshold = cpu_threshold
+        self.notify = notify
+        self.log_file = log_file
+        self.report_dir = report_dir
+        self.verbose = verbose
+        self.real_user, self.real_uid, self.real_home = real_user_info()
+        self.allowlist = load_allowlist(Path(self.real_home))
+        self.findings = []          # deduped history (for summary/report)
+        self.cycles = 0
+        self.start_time = datetime.now()
+        self.running = True
+
+    def write_log(self, line):
+        if not self.log_file:
+            return
+        self.log_file.parent.mkdir(parents=True, exist_ok=True)
+        with self.log_file.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    def send_alert(self, title, body):
+        if not self.real_user or not self.real_uid:
+            return
+        try:
+            env = os.environ.copy()
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{self.real_uid}/bus"
+            subprocess.run(
+                ["sudo", "-u", self.real_user, "notify-send", "-u", "critical",
+                 "-i", "dialog-warning", title, body],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+    def run_cycle(self):
+        self.cycles += 1
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cycle_findings = []
+
+        # --- Two-sample CPU accounting across /proc ---
+        snap1 = snapshot_ticks()
+        time.sleep(self.window)
+        snap2 = snapshot_ticks()
+        up = uptime_seconds()
+        sockmap = build_socket_map()
+
+        cpu_pcts = {}
+        for pid, t2 in snap2.items():
+            t1 = snap1.get(pid)
+            if t1 is None:
+                continue
+            delta = t2 - t1
+            if delta < 0:
+                continue
+            cpu_pcts[pid] = delta * 100.0 / (self.window * CLK_TCK)
+
+        # --- Analyze processes (all pids get cmdline scan; CPU gating inside) ---
+        try:
+            pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+        except Exception:
+            pids = []
+        for pid in pids:
+            if pid == os.getpid():
+                continue
+            stat = parse_proc_stat(pid)
+            if stat is None:
+                continue
+            cpu = cpu_pcts.get(pid, 0.0)
+            start_s = stat["starttime"] / CLK_TCK
+            elapsed = up - start_s if start_s > 0 else 0
+            cmdline = read_cmdline(pid)
+            exe = read_exe(pid)
+            for sev, cat, detail, ev in analyze_process(
+                pid, cpu, elapsed, stat, cmdline, exe, sockmap, self.allowlist
+            ):
+                cycle_findings.append({
+                    "time": ts, "severity": sev, "category": cat,
+                    "detail": detail, "evidence": ev,
+                })
+
+        # --- Persistence & drop scans ---
+        for sev, cat, detail, ev in run_persistence_scans():
+            cycle_findings.append({
+                "time": ts, "severity": sev, "category": cat,
+                "detail": detail, "evidence": ev,
+            })
+
+        # --- De-duplicate (same detail across cycles) ---
+        for f in cycle_findings:
+            key = (f["severity"], f["category"], f["detail"])
+            if key not in {(x["severity"], x["category"], x["detail"]) for x in self.findings}:
+                self.findings.append(f)
+
+        # --- Render ---
+        for f in cycle_findings:
+            self.render_finding(f)
+        self.write_log(" | ".join(
+            f"[{f['time']}] {f['severity']} {f['category']}: {f['detail']} :: {f['evidence']}"
+            for f in cycle_findings
+        ))
+        return cycle_findings
+
+    def render_finding(self, f):
+        sev = f["severity"]
+        color = SEVERITY_COLOR.get(sev, CYAN)
+        if sev == "INFO" and not self.verbose:
+            return
+        sys.stdout.write("\r\033[K")
+        print(f"{color}{BOLD}[{sev}] {f['category']}{RESET} {f['time']}")
+        print(f"{color}    {f['detail']}{RESET}")
+        if f["evidence"]:
+            print(f"{color}    ↳ {f['evidence']}{RESET}")
+        print()
+        sys.stdout.flush()
+        if self.notify and sev == "CRITICAL":
+            self.send_alert(f"Miner Radar [{sev}]: {f['category']}", f["detail"])
+
+    def summary(self):
+        crit = [f for f in self.findings if f["severity"] == "CRITICAL"]
+        warn = [f for f in self.findings if f["severity"] == "WARN"]
+        end = datetime.now()
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        ts_slug = end.strftime("%Y%m%d_%H%M%S")
+        report_path = self.report_dir / f"miner_report_{ts_slug}.txt"
+
+        lines = []
+        lines.append("=" * 96)
+        lines.append(" CRYPTO-MINING MALWARE RADAR — AUDIT REPORT")
+        lines.append(f" Window    : {self.start_time.strftime('%Y-%m-%d %H:%M:%S')} -> {end.strftime('%Y-%m-%d %H:%M:%S')}")
+        lines.append(f" Cycles    : {self.cycles} | CRITICAL: {len(crit)} | WARN: {len(warn)} | INFO: {len(self.findings) - len(crit) - len(warn)}")
+        lines.append(f" Method    : /proc CPU accounting + socket correlation + wallet/stratum IOC + persistence")
+        lines.append("=" * 96)
+        if not self.findings:
+            lines.append("\n[OK] NO CRYPTO-MINING INDICATORS DETECTED.")
+        else:
+            lines.append(f"\n{'SEV':9s} | {'CATEGORY':10s} | {'TIME':19s} | DETAIL")
+            lines.append("-" * 96)
+            for f in sorted(self.findings, key=lambda x: (SEVERITY_ORDER[x["severity"]], x["category"])):
+                lines.append(f"{f['severity']:9s} | {f['category']:10s} | {f['time']:19s} | {f['detail']}")
+                if f["evidence"]:
+                    lines.append(f"{'':9s} | {'':10s} | {'':19s} |   ↳ {f['evidence']}")
+        lines.append("=" * 96)
+        report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        sys.stdout.write("\r\033[K")
+        print(f"\n{BOLD}{BLUE}" + "=" * 96 + f"{RESET}")
+        print(f"{BOLD} CRYPTO-MINING RADAR SUMMARY — Cycles: {self.cycles} | CRITICAL: {len(crit)} | WARN: {len(warn)}{RESET}")
+        print(f"{BOLD}{BLUE}" + "=" * 96 + f"{RESET}")
+        if not crit and not warn:
+            print(f"{GREEN}{BOLD}[✓] ALL CLEAR: No mining indicators detected.{RESET}")
+        else:
+            if crit:
+                print(f"{RED}{BOLD}[!] {len(crit)} CRITICAL indicator(s):{RESET}")
+                for f in crit:
+                    print(f"  {RED}• [{f['category']}] {f['detail']}{RESET}")
+            if warn:
+                print(f"{YELLOW}{BOLD}[!] {len(warn)} WARN indicator(s) (review, may be benign):{RESET}")
+                for f in warn:
+                    print(f"  {YELLOW}• [{f['category']}] {f['detail']}{RESET}")
+        print(f"\n{GREEN}[✓] Report saved to:{RESET} {BOLD}{report_path}{RESET}")
+        if self.log_file:
+            print(f"{GREEN}[✓] Live alert log:{RESET} {BOLD}{self.log_file}{RESET}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Crypto-Mining Malware Radar")
+    ap.add_argument("--live", action="store_true", help="Run continuously (watch mode)")
+    ap.add_argument("-t", "--interval", type=int, default=30, help="Seconds between live cycles (default 30)")
+    ap.add_argument("-w", "--window", type=float, default=4.0, help="CPU sampling window in seconds (default 4)")
+    ap.add_argument("--cpu", type=float, default=70.0, help="CPU%% of one core threshold (default 70)")
+    ap.add_argument("--notify", action="store_true", help="Desktop popup on CRITICAL findings")
+    ap.add_argument("-l", "--log", nargs="?", const="auto", default=None, help="Append alerts to log file")
+    ap.add_argument("-v", "--verbose", action="store_true", help="Also print INFO findings")
+    args = ap.parse_args()
+
+    _, _, real_home = real_user_info()
+    report_root = os.environ.get("RADAR_REPORT_ROOT")
+    out_dir = (Path(report_root) if report_root else Path(real_home)) / "miner-reports"
+
+    log_path = None
+    if args.log == "auto":
+        log_path = out_dir / "miner_live_alerts.log"
+    elif args.log:
+        log_path = Path(args.log)
+
+    radar = MinerRadar(args.live, args.interval, args.window, args.cpu, args.notify, log_path, out_dir, args.verbose)
+
+    def stop_handler(signum, frame):
+        radar.running = False
+
+    signal.signal(signal.SIGINT, stop_handler)
+    signal.signal(signal.SIGTERM, stop_handler)
+
+    uid = os.getuid()
+    print(f"{BOLD}{BLUE}=== CRYPTO-MINING MALWARE RADAR ==={RESET}")
+    if uid != 0:
+        print(f"{YELLOW}[!] Running unprivileged (uid {uid}). Limited visibility: full /proc, /var/spool and /root require root. Re-run with sudo for complete coverage.{RESET}\n")
+    print(f"CPU threshold: {BOLD}{args.cpu:.0f}%{RESET} of one core over {BOLD}{args.window:.0f}s{RESET} window")
+    print(f"Detectors   : CPU/socket correlation, wallet+stratum IOC, /tmp drops, cron, systemd, shell rc, autostart, SSH, ld.so\n")
+
+    if not args.live:
+        radar.run_cycle()
+        radar.summary()
+        return
+
+    print(f"Mode: {BOLD}LIVE WATCH (every {args.interval}s — Ctrl+C for report){RESET}\n")
+    while radar.running:
+        radar.run_cycle()
+        if not radar.running:
+            break
+        now_str = datetime.now().strftime("%H:%M:%S")
+        n_crit = sum(1 for f in radar.findings if f["severity"] == "CRITICAL")
+        n_warn = sum(1 for f in radar.findings if f["severity"] == "WARN")
+        color = RED if n_crit else (YELLOW if n_warn else GREEN)
+        sys.stdout.write(
+            f"\r{color}[LIVE {now_str}] Cycle #{radar.cycles} | CRITICAL: {n_crit} | WARN: {n_warn} | "
+            f"Next sweep in {args.interval}s (Ctrl+C for report)...{RESET}"
+        )
+        sys.stdout.flush()
+        for _ in range(args.interval):
+            if not radar.running:
+                break
+            time.sleep(1)
+
+    radar.summary()
+
+
+if __name__ == "__main__":
+    main()

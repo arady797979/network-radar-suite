@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Network Radar Suite - Packet Capture
+Comment=Packet capture and threat hunting
+Exec=@@RADAR@@ tcpdump
+Icon=network-workgroup
+Terminal=true
+Categories=Network;

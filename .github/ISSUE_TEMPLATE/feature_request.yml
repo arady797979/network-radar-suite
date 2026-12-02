@@ -1,0 +1,51 @@
+name: Feature request
+description: Propose a focused, authorized-use improvement
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe the operator need without including sensitive network data.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Explain the interface and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Describe existing commands or workflows that do not meet the need.
+  - type: dropdown
+    id: hardware
+    attributes:
+      label: Hardware dependency
+      options:
+        - None
+        - Standard network interface
+        - Monitor-mode Wi-Fi adapter
+        - Packet-capture capability
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: implications
+    attributes:
+      label: Security and portability implications
+      description: Note privileges, dependencies, data sensitivity, and supported-platform effects.
+    validations:
+      required: true
+  - type: checkboxes
+    id: authorization
+    attributes:
+      label: Authorized use
+      options:
+        - label: This request is for defensive, educational, troubleshooting, or explicitly authorized testing use.
+          required: true

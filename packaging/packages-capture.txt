@@ -1,0 +1,3 @@
+# Packet acquisition and protocol decoding dependencies.
+tcpdump
+tshark

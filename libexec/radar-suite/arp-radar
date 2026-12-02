@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+import argparse
+import ipaddress
+import os
+import pwd
+import signal
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+# Suppress Scapy IPv6/route startup noise
+import logging
+logging.getLogger("scapy.runtime").setLevel(logging.ERROR)
+
+from scapy.all import ARP, Ether, conf, sniff, srp  # noqa: E402
+
+# High-contrast ANSI colors safe for light and dark Konsole themes
+BOLD = "\033[1m"
+RED = "\033[1;31m"
+GREEN = "\033[1;32m"
+YELLOW = "\033[1;33m"
+BLUE = "\033[1;34m"
+MAGENTA = "\033[1;35m"
+CYAN = "\033[1;36m"
+RESET = "\033[0m"
+
+
+def invoking_home() -> Path:
+    """Return the invoking user's home across direct, sudo, and pkexec runs."""
+    try:
+        if os.environ.get("SUDO_USER"):
+            return Path(pwd.getpwnam(os.environ["SUDO_USER"]).pw_dir)
+        if os.environ.get("PKEXEC_UID"):
+            return Path(pwd.getpwuid(int(os.environ["PKEXEC_UID"])).pw_dir)
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (KeyError, ValueError):
+        return Path.home()
+
+
+def get_iface_info(iface: str):
+    """Detect local IPv4 CIDR, gateway IP, and local MAC for the chosen interface."""
+    ip_cidr = None
+    local_mac = None
+    gw_ip = None
+
+    try:
+        out = subprocess.check_output(["ip", "-o", "-4", "addr", "show", iface], text=True)
+        for part in out.split():
+            if "/" in part and "." in part:
+                ip_cidr = part
+                break
+    except Exception:
+        pass
+
+    try:
+        mac_path = Path(f"/sys/class/net/{iface}/address")
+        if mac_path.exists():
+            local_mac = mac_path.read_text().strip().lower()
+    except Exception:
+        pass
+
+    try:
+        route_out = subprocess.check_output(["ip", "-4", "route", "show", "dev", iface], text=True)
+        for line in route_out.splitlines():
+            if line.startswith("default via "):
+                gw_ip = line.split()[2]
+                break
+    except Exception:
+        pass
+
+    return ip_cidr, local_mac, gw_ip
+
+
+def load_oui_db():
+    """Load local IEEE OUI vendor prefixes if installed on Kali."""
+    oui_map = {}
+    candidates = [
+        Path("/usr/share/ieee-data/oui.txt"),
+        Path("/usr/share/arp-scan/ieee-oui.txt"),
+        Path("/var/lib/ieee-data/oui.txt"),
+    ]
+    for path in candidates:
+        if path.exists():
+            try:
+                with path.open("r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if "(hex)" in line:
+                            parts = line.split("(hex)")
+                            prefix = parts[0].strip().replace("-", ":").lower()
+                            vendor = parts[1].strip()
+                            if len(prefix) == 8:
+                                oui_map[prefix] = vendor
+                        elif "\t" in line and not line.startswith("#"):
+                            prefix_raw, vendor = line.split("\t", 1)
+                            prefix_raw = prefix_raw.strip().lower()
+                            if len(prefix_raw) == 6:
+                                prefix = f"{prefix_raw[0:2]}:{prefix_raw[2:4]}:{prefix_raw[4:6]}"
+                                oui_map[prefix] = vendor.strip()
+                if oui_map:
+                    break
+            except Exception:
+                continue
+    return oui_map
+
+
+def classify_mac(mac: str, oui_db: dict):
+    mac_l = mac.lower()
+    second_nibble = mac_l[1]
+    is_random = second_nibble in {"2", "6", "a", "e"}
+    if is_random:
+        return True, "RANDOMIZED (LAA)"
+    vendor = oui_db.get(mac_l[:8], "Unknown OUI")
+    return False, vendor
+
+
+class ArpRadar:
+    def __init__(self, iface: str, active: bool, once: bool, log_file: Path | None, report_dir: Path):
+        self.iface = iface
+        self.active = active
+        self.once = once
+        self.log_file = log_file
+        self.report_dir = report_dir
+        self.oui_db = load_oui_db()
+        self.ip_cidr, self.local_mac, self.gw_ip = get_iface_info(iface)
+        self.hosts = {}  # ip -> dict(mac, first_seen, last_seen, count, source, history)
+        self.alerts = []
+        self.start_time = datetime.now()
+        self.running = True
+
+    def write_log(self, line: str):
+        if not self.log_file:
+            return
+        self.log_file.parent.mkdir(parents=True, exist_ok=True)
+        with self.log_file.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    def record_host(self, ip: str, mac: str, source: str):
+        if not ip or ip == "0.0.0.0" or not mac or mac in {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"}:
+            return
+        mac = mac.lower()
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        is_rand, vendor = classify_mac(mac, self.oui_db)
+        tag = f"{MAGENTA}[RANDOMIZED]{RESET}" if is_rand else f"{GREEN}[{vendor}]{RESET}"
+
+        if ip not in self.hosts:
+            self.hosts[ip] = {
+                "mac": mac,
+                "first_seen": now,
+                "last_seen": now,
+                "count": 1,
+                "source": source,
+                "mac_history": {mac},
+            }
+            role = ""
+            if ip == self.gw_ip:
+                role = f" {CYAN}[GATEWAY]{RESET}"
+            elif self.local_mac and mac == self.local_mac:
+                role = f" {BLUE}[THIS HOST]{RESET}"
+
+            msg = f"[{now}] NEW HOST ({source:7s}) | IP: {ip:15s} | MAC: {mac} | {vendor}{role}"
+            print(f"{BOLD}[+]{RESET} {CYAN}{ip:15s}{RESET} -> {BOLD}{mac}{RESET} {tag}{role} ({source})")
+            self.write_log(msg)
+        else:
+            entry = self.hosts[ip]
+            entry["last_seen"] = now
+            entry["count"] += 1
+            if entry["mac"] != mac:
+                alert = f"[{now}] SPOOF/CHANGE ALERT: IP {ip} switched MAC from {entry['mac']} to {mac}!"
+                self.alerts.append(alert)
+                print(f"{RED}[!] {alert}{RESET}")
+                self.write_log(alert)
+                entry["mac"] = mac
+                entry["mac_history"].add(mac)
+
+    def run_active_sweep(self):
+        if not self.ip_cidr:
+            print(f"{RED}[!] Cannot run active sweep: {self.iface} has no IPv4 subnet assigned.{RESET}")
+            return
+        net = ipaddress.IPv4Interface(self.ip_cidr).network
+        if net.prefixlen < 20:
+            # Cap oversized subnets to /24 around local IP to prevent broadcast storms
+            local_ip = self.ip_cidr.split("/")[0]
+            net = ipaddress.IPv4Network(f"{local_ip}/24", strict=False)
+
+        target_cidr = str(net)
+        print(f"{YELLOW}[*] ACTIVE MODE: Broadcasting ARP sweep across {target_cidr} on {self.iface}...{RESET}")
+        pkt = Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=target_cidr)
+        answered, _ = srp(pkt, iface=self.iface, timeout=2.5, inter=0.005, verbose=False)
+        for _, rcv in answered:
+            self.record_host(rcv.psrc, rcv.hwsrc, "ACTIVE")
+        print(f"{GREEN}[*] Active sweep finished ({len(answered)} replies received).{RESET}")
+
+    def handle_packet(self, pkt):
+        if not pkt.haslayer(ARP):
+            return
+        arp = pkt[ARP]
+        # op == 1 (who-has), op == 2 (is-at)
+        if arp.op in (1, 2):
+            self.record_host(arp.psrc, arp.hwsrc, "PASSIVE")
+
+    def save_and_print_report(self):
+        end_time = datetime.now()
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        ts_slug = end_time.strftime("%Y%m%d_%H%M%S")
+        report_path = self.report_dir / f"arp_report_{self.iface}_{ts_slug}.txt"
+
+        sorted_ips = sorted(self.hosts.keys(), key=lambda x: tuple(int(p) for p in x.split(".")))
+        rand_total = sum(1 for ip in sorted_ips if classify_mac(self.hosts[ip]["mac"], self.oui_db)[0])
+
+        lines = []
+        lines.append("=" * 92)
+        lines.append(f" ARP RADAR RECONNAISSANCE REPORT — Interface: {self.iface}")
+        lines.append(f" Mode: {'ACTIVE + PASSIVE' if self.active else '100% SILENT PASSIVE'} | Subnet: {self.ip_cidr or 'Unassigned'}")
+        lines.append(f" Window: {self.start_time.strftime('%Y-%m-%d %H:%M:%S')} -> {end_time.strftime('%Y-%m-%d %H:%M:%S')}")
+        lines.append(f" Total Hosts Discovered: {len(sorted_ips)} | Randomized MACs: {rand_total} | Alerts: {len(self.alerts)}")
+        lines.append("=" * 92)
+        lines.append(f"{'IP ADDRESS':16s} | {'MAC ADDRESS':17s} | {'TYPE / VENDOR':30s} | {'PKTS':5s} | {'ROLE / NOTES'}")
+        lines.append("-" * 92)
+
+        for ip in sorted_ips:
+            h = self.hosts[ip]
+            is_rand, vendor = classify_mac(h["mac"], self.oui_db)
+            notes = []
+            if ip == self.gw_ip:
+                notes.append("GATEWAY")
+            if self.local_mac and h["mac"] == self.local_mac:
+                notes.append("LOCAL_HOST")
+            if len(h["mac_history"]) > 1:
+                notes.append(f"MAC_CHANGED({len(h['mac_history'])})")
+            notes.append(h["source"])
+            lines.append(f"{ip:16s} | {h['mac']:17s} | {vendor[:30]:30s} | {str(h['count']):5s} | {','.join(notes)}")
+
+        if self.alerts:
+            lines.append("\n[SECURITY / ARP SPOOF ALERTS]")
+            for a in self.alerts:
+                lines.append(f"  ! {a}")
+
+        lines.append("=" * 92)
+        report_text = "\n".join(lines)
+        report_path.write_text(report_text + "\n", encoding="utf-8")
+
+        print("\n" + f"{BOLD}{BLUE}" + "=" * 92 + f"{RESET}")
+        print(f"{BOLD} ARP RADAR FINAL REPORT ({len(sorted_ips)} devices spotted | {rand_total} randomized MACs){RESET}")
+        print(f"{BOLD}{BLUE}" + "=" * 92 + f"{RESET}")
+        print(f"{BOLD}{'IP ADDRESS':16s} | {'MAC ADDRESS':17s} | {'TYPE / VENDOR':30s} | {'PKTS':5s} | {'ROLE / NOTES'}{RESET}")
+        print("-" * 92)
+
+        for ip in sorted_ips:
+            h = self.hosts[ip]
+            is_rand, vendor = classify_mac(h["mac"], self.oui_db)
+            v_col = f"{MAGENTA}{vendor[:30]:30s}{RESET}" if is_rand else f"{GREEN}{vendor[:30]:30s}{RESET}"
+            notes = []
+            if ip == self.gw_ip:
+                notes.append("GATEWAY")
+            if self.local_mac and h["mac"] == self.local_mac:
+                notes.append("THIS HOST")
+            if len(h["mac_history"]) > 1:
+                notes.append("SPOOF/CHANGE!")
+            notes.append(h["source"])
+            print(f"{CYAN}{ip:16s}{RESET} | {BOLD}{h['mac']:17s}{RESET} | {v_col} | {str(h['count']):5s} | {', '.join(notes)}")
+
+        if self.alerts:
+            print(f"\n{RED}{BOLD}[!] ANOMALIES DETECTED:{RESET}")
+            for a in self.alerts:
+                print(f"{RED}  - {a}{RESET}")
+
+        print(f"\n{GREEN}[✓] Full report saved to:{RESET} {BOLD}{report_path}{RESET}")
+        if self.log_file:
+            print(f"{GREEN}[✓] Live event log saved to:{RESET} {BOLD}{self.log_file}{RESET}")
+
+
+def main():
+    if os.geteuid() != 0:
+        print(f"{RED}[!] arp-radar requires root privileges for raw Layer 2 sockets. Run with sudo.{RESET}")
+        sys.exit(1)
+
+    parser = argparse.ArgumentParser(
+        description="Silent-by-default & Active ARP Reconnaissance Scanner with Auto-Reporting"
+    )
+    parser.add_argument("-i", "--iface", default=os.environ.get("MGMT_IF", "wlan0"), help="Network interface (default: MGMT_IF or wlan0)")
+    parser.add_argument("-a", "--active", action="store_true", help="Send active ARP broadcast sweep (noisy)")
+    parser.add_argument("--once", action="store_true", help="With --active, exit immediately after sweep & save report")
+    parser.add_argument("-l", "--log", nargs="?", const="auto", default=None, help="Enable live event logging (optional custom path)")
+    parser.add_argument("-o", "--outdir", default=str(Path.home() / "arp-reports"), help="Directory for saved exit reports")
+    args = parser.parse_args()
+
+    base_home = invoking_home()
+    report_root = os.environ.get("RADAR_REPORT_ROOT")
+    if args.outdir != str(Path.home() / "arp-reports"):
+        out_dir = Path(args.outdir)
+    elif report_root:
+        out_dir = Path(report_root) / "arp-reports"
+    else:
+        out_dir = base_home / "arp-reports"
+
+    log_path = None
+    if args.log == "auto":
+        log_path = out_dir / "arp_live_events.log"
+    elif args.log:
+        log_path = Path(args.log)
+
+    conf.verb = 0
+    radar = ArpRadar(args.iface, args.active, args.once, log_path, out_dir)
+
+    def stop_handler(signum, frame):
+        radar.running = False
+
+    signal.signal(signal.SIGINT, stop_handler)
+    signal.signal(signal.SIGTERM, stop_handler)
+
+    mode_banner = f"{YELLOW}ACTIVE SWEEP + PASSIVE WATCH{RESET}" if args.active else f"{GREEN}100% SILENT PASSIVE LISTEN (0 packets sent){RESET}"
+    print(f"{BOLD}{BLUE}=== ARP RADAR STARTED ON {args.iface} ==={RESET}")
+    print(f"Mode: {mode_banner} | Subnet: {radar.ip_cidr or 'N/A'} | Gateway: {radar.gw_ip or 'N/A'}")
+    if log_path:
+        print(f"Live Logging: {CYAN}{log_path}{RESET}")
+
+    if args.active:
+        radar.run_active_sweep()
+        if args.once:
+            radar.save_and_print_report()
+            return
+
+    print(f"Listening for ARP frames... Press {BOLD}Ctrl+C{RESET} to stop and generate report.\n")
+    while radar.running:
+        sniff(iface=args.iface, filter="arp", prn=radar.handle_packet, store=False, timeout=1)
+
+    radar.save_and_print_report()
+
+
+if __name__ == "__main__":
+    main()

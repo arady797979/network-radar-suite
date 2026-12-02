@@ -1,0 +1,50 @@
+#!/usr/bin/env zsh
+
+SCRIPT_DIR=${0:A:h}
+LIBEXEC="${RADAR_LIBEXEC:-$SCRIPT_DIR}"
+source "$SCRIPT_DIR/radar-config.zsh" || exit 1
+
+BOLD=$'\e[1m'
+BLUE=$'\e[1;34m'
+GREEN=$'\e[1;32m'
+YELLOW=$'\e[1;33m'
+CYAN=$'\e[1;36m'
+RESET=$'\e[0m'
+
+MGMT_IF="${MGMT_IF:-wlan0}"
+
+clear
+echo "${BOLD}${BLUE}====================================================================${RESET}"
+echo "${BOLD} DNS RADAR — MULTI-GATEWAY HIJACK SCANNER ($MGMT_IF)${RESET}"
+echo "${BOLD}${BLUE}====================================================================${RESET}"
+echo ""
+echo "Select Scan Mode:"
+echo "  ${GREEN}[1]${RESET} ${BOLD}Live Quiet Watch (Default)${RESET} — Scans every 15s across all gateways; prints ONLY mismatches in RED"
+echo "  ${CYAN}[2]${RESET} ${BOLD}Single Instant Audit Sweep${RESET} — Tests all domains & gateways once and saves report"
+echo ""
+printf "Choice [1/2] (press ENTER for 1): "
+read -r MODE_CHOICE
+
+printf "Custom domains to add (comma-separated, or press ENTER for default 7 sites): "
+read -r EXTRA_DOMAINS
+
+printf "Enable desktop popup alerts + continuous mismatch log file? [Y/n]: "
+read -r LOG_CHOICE
+
+ARGS=("-i" "$MGMT_IF")
+
+if [[ "$MODE_CHOICE" != "2" ]]; then
+  ARGS+=("--live" "-t" "15")
+fi
+
+if [[ -n "$EXTRA_DOMAINS" ]]; then
+  DEFAULT_LIST="cloudflare.com,google.com,github.com,debian.org,quad9.net,wikipedia.org,kali.org"
+  ARGS+=("-d" "${DEFAULT_LIST},${EXTRA_DOMAINS}")
+fi
+
+if [[ ! "$LOG_CHOICE" =~ ^[Nn]$ ]]; then
+  ARGS+=("--notify" "--log")
+fi
+
+echo ""
+"$LIBEXEC/dns-radar" "${ARGS[@]}"

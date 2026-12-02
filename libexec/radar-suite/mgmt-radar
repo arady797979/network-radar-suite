@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import pwd
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import defaultdict, deque
+from datetime import datetime
+from pathlib import Path
+
+# High-contrast ANSI colors safe for both light and dark Konsole themes
+BOLD = "\033[1m"
+RED = "\033[1;31m"
+GREEN = "\033[1;32m"
+YELLOW = "\033[1;33m"
+BLUE = "\033[1;34m"
+MAGENTA = "\033[1;35m"
+CYAN = "\033[1;36m"
+RESET = "\033[0m"
+
+
+def invoking_home() -> Path:
+    """Return the invoking user's home across direct, sudo, and pkexec runs."""
+    try:
+        if os.environ.get("SUDO_USER"):
+            return Path(pwd.getpwnam(os.environ["SUDO_USER"]).pw_dir)
+        if os.environ.get("PKEXEC_UID"):
+            return Path(pwd.getpwuid(int(os.environ["PKEXEC_UID"])).pw_dir)
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (KeyError, ValueError):
+        return Path.home()
+
+
+SUBTYPE_NAMES = {
+    "0": ("ASSOC-REQ", CYAN),
+    "1": ("ASSOC-RESP", CYAN),
+    "2": ("REASSOC-REQ", CYAN),
+    "3": ("REASSOC-RESP", CYAN),
+    "4": ("PROBE-REQ", BLUE),
+    "5": ("PROBE-RESP", GREEN),
+    "8": ("BEACON", GREEN),
+    "10": ("DISASSOC", RED),
+    "11": ("AUTH", YELLOW),
+    "12": ("DEAUTH", RED),
+    "13": ("ACTION", MAGENTA),
+}
+
+REASON_CODES = {
+    "1": "Unspecified reason",
+    "2": "Previous auth no longer valid",
+    "3": "Deauth: STA leaving ESS/IBSS",
+    "4": "Disassoc: Inactivity timeout",
+    "5": "Disassoc: AP unable to handle all STAs",
+    "6": "Class 2 frame from non-auth STA",
+    "7": "Class 3 frame from non-assoc STA",
+    "8": "Disassoc: STA leaving BSS",
+    "15": "4-Way Handshake timeout",
+}
+
+
+def decode_ssid(raw_ssid: str) -> str:
+    if not raw_ssid or raw_ssid == "<MISSING>":
+        return "<Hidden/Empty>"
+    # tshark sometimes outputs hex-encoded SSIDs like 7a or null bytes 000000...
+    cleaned = raw_ssid.strip()
+    if all(c in "0123456789abcdefABCDEF" for c in cleaned) and len(cleaned) % 2 == 0 and len(cleaned) >= 2:
+        try:
+            raw_bytes = bytes.fromhex(cleaned)
+            if all(b == 0 for b in raw_bytes):
+                return f"<Hidden SSID ({len(raw_bytes)}B)>"
+            decoded = raw_bytes.decode("utf-8", errors="replace")
+            if decoded.isprintable():
+                return decoded
+        except Exception:
+            pass
+    if cleaned.replace("\\x00", "") == "":
+        return "<Hidden SSID>"
+    return cleaned
+
+
+def is_randomized_mac(mac: str) -> bool:
+    if not mac or len(mac) < 2:
+        return False
+    return mac[1].lower() in {"2", "6", "a", "e"}
+
+
+def send_desktop_alert(title: str, body: str):
+    sudo_user = os.environ.get("SUDO_USER") or os.environ.get("USER")
+    if not sudo_user:
+        return
+    try:
+        uid = subprocess.check_output(["id", "-u", sudo_user], text=True).strip()
+        env = os.environ.copy()
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{uid}/bus"
+        subprocess.run(
+            ["sudo", "-u", sudo_user, "notify-send", "-u", "critical", "-i", "security-high", title, body],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def iface_mode(iface: str) -> str:
+    """Current nl80211 type of an interface ("monitor", "managed", ...)."""
+    out = subprocess.run(["iw", "dev", iface, "info"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "type":
+            return parts[1]
+    return ""
+
+
+class MgmtRadar:
+    def __init__(self, iface: str, target_mac: str | None, channel: int | None, quiet: bool, notify: bool, log_path: Path):
+        self.iface = iface
+        self.target_mac = target_mac.lower() if target_mac else None
+        self.channel = channel
+        self.quiet = quiet
+        self.notify = notify
+        self.log_path = log_path
+        self.running = True
+        self.tshark_proc = None
+        self.was_monitor = False
+
+        # Telemetry & Threat Intelligence State
+        self.start_time = datetime.now()
+        self.total_frames = 0
+        self.subtype_counts = defaultdict(int)
+        self.ssid_registry = {}  # ssid -> dict(bssid -> dict(ch, rsn, first_seen))
+        self.deauth_window = deque()  # timestamps of recent deauth/disassoc frames
+        self.alerts = []
+        self.alert_cooldowns = {}  # key -> last_alert_ts
+        self.unique_devices = set()
+
+    def set_monitor_mode(self):
+        # Remember the starting mode so the adapter is left as it was found.
+        self.was_monitor = iface_mode(self.iface) == "monitor"
+        subprocess.run(["ip", "link", "set", self.iface, "down"], check=True)
+        subprocess.run(["iw", "dev", self.iface, "set", "type", "monitor"], check=True)
+        subprocess.run(["ip", "link", "set", self.iface, "up"], check=True)
+        if self.channel:
+            subprocess.run(["iw", "dev", self.iface, "set", "channel", str(self.channel)], check=False)
+
+    def restore_managed_mode(self):
+        # A dedicated monitor adapter stays in monitor mode.
+        if self.was_monitor:
+            return
+        try:
+            subprocess.run(["ip", "link", "set", self.iface, "down"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["iw", "dev", self.iface, "set", "type", "managed"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["ip", "link", "set", self.iface, "up"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+    def channel_hopper(self):
+        # Hop across standard 2.4 GHz (1, 6, 11, 2-13) and common 5 GHz channels if no static channel is locked
+        channels = [1, 6, 11, 2, 7, 3, 8, 4, 9, 5, 10, 12, 13, 36, 40, 44, 48, 149, 153, 157, 161]
+        idx = 0
+        while self.running:
+            ch = channels[idx % len(channels)]
+            subprocess.run(
+                ["iw", "dev", self.iface, "set", "channel", str(ch)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            idx += 1
+            time.sleep(0.6)
+
+    def write_log(self, plain_line: str):
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(plain_line + "\n")
+
+    def trigger_alert(self, key: str, message: str):
+        now = time.time()
+        if now - self.alert_cooldowns.get(key, 0) < 10:
+            return
+        self.alert_cooldowns[key] = now
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        full_alert = f"[{ts}] ALERT: {message}"
+        self.alerts.append(full_alert)
+        self.write_log(full_alert)
+
+        if self.quiet:
+            sys.stdout.write("\r\033[K")
+        print(f"{RED}{BOLD}[!!!] {full_alert}{RESET}")
+        sys.stdout.flush()
+
+        if self.notify:
+            send_desktop_alert("802.11 MitM / Impersonation Alert", message)
+
+    def build_tshark_cmd(self):
+        # Capture only IEEE 802.11 management frames (type == 0)
+        display_filter = "wlan.fc.type == 0"
+        if self.target_mac:
+            display_filter += (
+                f" && (wlan.sa == {self.target_mac} || wlan.da == {self.target_mac} || wlan.bssid == {self.target_mac})"
+            )
+
+        return [
+            "tshark",
+            "-l",
+            "-n",
+            "-i",
+            self.iface,
+            "-Y",
+            display_filter,
+            "-T",
+            "fields",
+            "-E",
+            "separator=|",
+            "-E",
+            "occurrence=f",
+            "-e",
+            "wlan.fc.type_subtype",
+            "-e",
+            "wlan.sa",
+            "-e",
+            "wlan.da",
+            "-e",
+            "wlan.bssid",
+            "-e",
+            "wlan.ssid",
+            "-e",
+            "wlan_radio.channel",
+            "-e",
+            "wlan_radio.signal_dbm",
+            "-e",
+            "wlan.fixed.reason_code",
+            "-e",
+            "wlan.rsn.akms.type",
+        ]
+
+    def process_line(self, raw_line: str):
+        parts = raw_line.rstrip("\r\n").split("|")
+        if len(parts) < 9:
+            return
+
+        subtype_raw, sa, da, bssid, ssid_raw, ch, pwr, reason_raw, rsn_akm = parts[:9]
+        # Normalize subtype (tshark outputs decimal or hex depending on version)
+        try:
+            subtype_int = int(subtype_raw, 16) if subtype_raw.startswith("0x") else int(subtype_raw)
+            subtype_key = str(subtype_int)
+        except Exception:
+            subtype_key = subtype_raw
+
+        label, color = SUBTYPE_NAMES.get(subtype_key, (f"MGMT-{subtype_key}", BLUE))
+        sa = sa.lower() if sa else "ff:ff:ff:ff:ff:ff"
+        da = da.lower() if da else "ff:ff:ff:ff:ff:ff"
+        bssid = bssid.lower() if bssid else "-"
+        ssid = decode_ssid(ssid_raw)
+        ch = ch or "?"
+        pwr = f"{pwr}dBm" if pwr else "?dBm"
+        sec = "WPA2/3" if rsn_akm else "OPEN/LEGACY"
+
+        self.total_frames += 1
+        self.subtype_counts[label] += 1
+        for m in (sa, da, bssid):
+            if m and m not in {"-", "ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"}:
+                self.unique_devices.add(m)
+
+        ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        rand_tag = " [LAA-RAND]" if is_randomized_mac(sa) else ""
+
+        # --- THREAT INTELLIGENCE CHECK 1: Deauth / Disassoc Flood ---
+        if subtype_key in {"10", "12"}:
+            reason_clean = str(int(reason_raw, 16)) if reason_raw.startswith("0x") else reason_raw
+            reason_desc = REASON_CODES.get(reason_clean, f"Code {reason_raw or '?'}")
+            now_ts = time.time()
+            self.deauth_window.append(now_ts)
+            while self.deauth_window and now_ts - self.deauth_window[0] > 10.0:
+                self.deauth_window.popleft()
+
+            if len(self.deauth_window) >= 5:
+                self.trigger_alert(
+                    f"deauth_{bssid}",
+                    f"DEAUTH/DISASSOC FLOOD ({len(self.deauth_window)} frames/10s) on BSSID {bssid} | SA={sa} -> DA={da} ({reason_desc})",
+                )
+
+            plain = f"[{ts}] {label:11s} | CH:{ch:>3s} | {pwr:>7s} | SA:{sa}{rand_tag} -> DA:{da} | BSSID:{bssid} | Reason:{reason_desc}"
+            self.write_log(plain)
+            if not self.quiet:
+                print(
+                    f"{RED}{BOLD}[{ts}] {label:11s}{RESET} | CH:{ch:>3s} | {pwr:>7s} | "
+                    f"{BOLD}{sa}{RESET}{MAGENTA}{rand_tag}{RESET} -> {BOLD}{da}{RESET} | BSSID:{bssid} | {RED}{reason_desc}{RESET}"
+                )
+            return
+
+        # --- THREAT INTELLIGENCE CHECK 2: Evil-Twin / SSID Impersonation & Security Downgrade ---
+        if subtype_key in {"5", "8"} and not ssid.startswith("<Hidden"):
+            known_bssids = self.ssid_registry.setdefault(ssid, {})
+            if bssid not in known_bssids:
+                if len(known_bssids) >= 1:
+                    existing_list = ", ".join(f"{b} (CH {d['ch']}, {d['sec']})" for b, d in known_bssids.items())
+                    self.trigger_alert(
+                        f"eviltwin_{ssid}_{bssid}",
+                        f"MULTI-BSSID / EVIL-TWIN CANDIDATE for SSID '{ssid}': New BSSID {bssid} (CH {ch}, {sec}) vs Existing [{existing_list}]",
+                    )
+                known_bssids[bssid] = {"ch": ch, "sec": sec, "first_seen": ts}
+            else:
+                prev = known_bssids[bssid]
+                if prev["sec"] == "WPA2/3" and sec == "OPEN/LEGACY":
+                    self.trigger_alert(
+                        f"downgrade_{bssid}",
+                        f"SECURITY DOWNGRADE on SSID '{ssid}' ({bssid}): Switched from WPA2/3 to OPEN/LEGACY!",
+                    )
+
+        # Format standard management frame output
+        detail = f"SSID:{ssid} [{sec}]" if subtype_key in {"0", "2", "4", "5", "8"} else f"BSSID:{bssid}"
+        plain = f"[{ts}] {label:11s} | CH:{ch:>3s} | {pwr:>7s} | SA:{sa}{rand_tag} -> DA:{da} | {detail}"
+        self.write_log(plain)
+
+        if not self.quiet:
+            rand_col = f"{MAGENTA}{rand_tag}{RESET}" if rand_tag else ""
+            print(
+                f"[{ts}] {color}{label:11s}{RESET} | CH:{ch:>3s} | {pwr:>7s} | "
+                f"{BOLD}{sa}{RESET}{rand_col} -> {da} | {CYAN}{detail}{RESET}"
+            )
+
+    def run(self):
+        self.set_monitor_mode()
+        if not self.channel:
+            hopper = threading.Thread(target=self.channel_hopper, daemon=True)
+            hopper.start()
+
+        cmd = self.build_tshark_cmd()
+        self.tshark_proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+
+        last_status = 0.0
+        try:
+            while self.running and self.tshark_proc.poll() is None:
+                line = self.tshark_proc.stdout.readline()
+                if line:
+                    self.process_line(line)
+                if self.quiet and (time.time() - last_status >= 1.0):
+                    last_status = time.time()
+                    elapsed = int(time.time() - self.start_time.timestamp())
+                    sys.stdout.write(
+                        f"\r{CYAN}[SILENT LOGGING {elapsed:4d}s] Frames: {self.total_frames} | "
+                        f"Unique Devices: {len(self.unique_devices)} | Alerts: {len(self.alerts)} | Ctrl+C to stop...{RESET}"
+                    )
+                    sys.stdout.flush()
+        finally:
+            if self.tshark_proc and self.tshark_proc.poll() is None:
+                self.tshark_proc.terminate()
+                try:
+                    self.tshark_proc.wait(timeout=2)
+                except Exception:
+                    self.tshark_proc.kill()
+            self.restore_managed_mode()
+            self.print_summary()
+
+    def print_summary(self):
+        if self.quiet:
+            sys.stdout.write("\r\033[K")
+        end_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        print(f"\n{BOLD}{BLUE}" + "=" * 92 + f"{RESET}")
+        print(f"{BOLD} 802.11 MANAGEMENT RADAR SUMMARY ({end_ts}){RESET}")
+        print(f" Total Mgmt Frames: {BOLD}{self.total_frames}{RESET} | Unique MACs: {BOLD}{len(self.unique_devices)}{RESET} | Security Alerts: {RED}{BOLD}{len(self.alerts)}{RESET}")
+        print(f"{BOLD}{BLUE}" + "=" * 92 + f"{RESET}")
+
+        if self.subtype_counts:
+            breakdown = " | ".join(f"{k}: {v}" for k, v in sorted(self.subtype_counts.items(), key=lambda x: -x[1]))
+            print(f"{GREEN}Frame Breakdown:{RESET} {breakdown}")
+
+        if self.alerts:
+            print(f"\n{RED}{BOLD}[!] SECURITY ALERTS TRIGGERED:{RESET}")
+            for a in self.alerts:
+                print(f"  {RED}• {a}{RESET}")
+
+        print(f"\n{GREEN}[✓] Full timestamped frame log saved to:{RESET} {BOLD}{self.log_path}{RESET}")
+
+
+def main():
+    if os.geteuid() != 0:
+        print(f"{RED}[!] mgmt-radar requires root privileges to set {BOLD}wlan1{RESET}{RED} monitor mode. Run with sudo.{RESET}")
+        sys.exit(1)
+
+    parser = argparse.ArgumentParser(
+        description="High-Contrast IEEE 802.11 Management Frame & MitM/Evil-Twin Radar on wlan1"
+    )
+    parser.add_argument("-i", "--iface", default=os.environ.get("MON_IF", "wlan1"), help="Monitor interface (default: MON_IF or wlan1)")
+    parser.add_argument("-m", "--mac", default=None, help="Filter strictly on one target MAC/BSSID (e.g. 22:3c:04:95:4f:ca)")
+    parser.add_argument("-c", "--channel", type=int, default=None, help="Lock onto a single Wi-Fi channel (default: auto-hop)")
+    parser.add_argument("-q", "--quiet", action="store_true", help="Log-only mode (suppresses live frame printing; still prints RED alerts)")
+    parser.add_argument("--notify", action="store_true", help="Trigger critical KDE desktop alert on MitM/Deauth/Evil-Twin detection")
+    parser.add_argument("-l", "--log", default=None, help="Custom output log file path")
+    args = parser.parse_args()
+
+    base_home = invoking_home()
+    report_root = os.environ.get("RADAR_REPORT_ROOT")
+    report_dir = (Path(report_root) if report_root else base_home) / "mgmt-reports"
+    ts_slug = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = Path(args.log) if args.log else (report_dir / f"mgmt_frames_{ts_slug}.log")
+
+    radar = MgmtRadar(args.iface, args.mac, args.channel, args.quiet, args.notify, log_path)
+
+    def handle_sig(signum, frame):
+        radar.running = False
+
+    signal.signal(signal.SIGINT, handle_sig)
+    signal.signal(signal.SIGTERM, handle_sig)
+
+    mode_str = f"{CYAN}LOG-ONLY (Quiet Console + Full File Log){RESET}" if args.quiet else f"{GREEN}LIVE COLORED STREAM + FULL FILE LOG{RESET}"
+    target_str = f"{MAGENTA}{args.mac.lower()}{RESET}" if args.mac else f"{GREEN}ALL NEARBY DEVICES{RESET}"
+    ch_str = f"Channel {args.channel}" if args.channel else "Auto-Hopping (2.4 GHz & 5 GHz)"
+
+    print(f"{BOLD}{BLUE}=== 802.11 MANAGEMENT FRAME RADAR ({args.iface}) ==={RESET}")
+    print(f"Display Mode : {mode_str}")
+    print(f"Target Filter: {target_str} | Radio: {ch_str}")
+    print(f"Log File     : {BOLD}{log_path}{RESET}")
+    print(f"Press {BOLD}Ctrl+C{RESET} at any time to stop and view summary.\n")
+
+    radar.run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,173 @@
+#!/usr/bin/env zsh
+
+SCRIPT_DIR=${0:A:h}
+LIBEXEC="${RADAR_LIBEXEC:-$SCRIPT_DIR}"
+source "$SCRIPT_DIR/radar-config.zsh" || exit 1
+
+# Colors safe for both light and dark Konsole themes
+BOLD=$'\e[1m'
+RED=$'\e[1;31m'
+GREEN=$'\e[1;32m'
+BLUE=$'\e[1;34m'
+MAGENTA=$'\e[1;35m'
+CYAN=$'\e[1;36m'
+RESET=$'\e[0m'
+
+MON_IF="${MON_IF:-wlan1}"
+MGMT_IF="${MGMT_IF:-wlan0}"
+TMP_DIR=$(mktemp -d /tmp/wifi_radar.XXXXXX)
+CSV_PREFIX="$TMP_DIR/capture"
+
+cleanup() {
+  sudo pkill -f "airodump-ng.*$TMP_DIR" 2>/dev/null || true
+  "$LIBEXEC/wifi-role" ensure-monitor "$MON_IF" >/dev/null 2>&1 || true
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT INT TERM
+
+clear
+echo "${BOLD}${BLUE}====================================================================${RESET}"
+echo "${BOLD} WI-FI RADAR — ACCESS POINT & CLIENT SCANNER ($MGMT_IF + $MON_IF)${RESET}"
+echo "${BOLD}${BLUE}====================================================================${RESET}"
+echo ""
+echo "${BOLD}${BLUE}=== STEP 1: MANAGED AP SCAN ($MGMT_IF — Connection Preserved) ===${RESET}"
+"$LIBEXEC/wifi-role" scan-details "$MGMT_IF"
+
+echo ""
+if ! ip link show "$MON_IF" >/dev/null 2>&1; then
+  echo "${RED}[!] $MON_IF not found. Plug in your external USB Wi-Fi adapter and approve in usbguard if blocked.${RESET}"
+  exit 1
+fi
+
+echo "${BOLD}${BLUE}=== STEP 2: MONITOR-MODE CLIENT CAPTURE ($MON_IF) ===${RESET}"
+echo "Press ${BOLD}ENTER${RESET} to ensure monitor mode and start capturing..."
+read -r
+
+"$LIBEXEC/wifi-role" monitor "$MON_IF" || exit 1
+
+# Run airodump-ng silently in background writing CSV so white-on-white TUI never obscures output
+sudo airodump-ng --write "$CSV_PREFIX" --write-interval 1 --output-format csv "$MON_IF" >/dev/null 2>&1 &
+AIRO_PID=$!
+
+echo "${GREEN}[*] Capturing 802.11 frames across channels on $MON_IF ($MGMT_IF stays online)...${RESET}"
+echo "Press ${BOLD}ENTER${RESET} at any time to pause capture and generate the AP & Client report."
+
+START_TS=$(date +%s)
+while kill -0 "$AIRO_PID" 2>/dev/null; do
+  ELAPSED=$(( $(date +%s) - START_TS ))
+  printf "\r${CYAN}[LIVE RADAR] Elapsed: %3ds | Press ENTER to stop & view report...${RESET}" "$ELAPSED"
+  if read -r -t 1; then
+    break
+  fi
+done
+echo ""
+
+sudo kill -INT "$AIRO_PID" 2>/dev/null || true
+wait "$AIRO_PID" 2>/dev/null || true
+
+echo "${BLUE}[*] Ensuring $MON_IF stays in monitor mode...${RESET}"
+"$LIBEXEC/wifi-role" ensure-monitor "$MON_IF" || true
+
+CSV_FILE="${CSV_PREFIX}-01.csv"
+if [[ ! -f "$CSV_FILE" ]]; then
+  echo "${RED}[!] No capture CSV generated. Ensure $MON_IF supports monitor mode.${RESET}"
+  exit 1
+fi
+
+python3 - "$CSV_FILE" << 'PYEOF'
+import csv
+import sys
+from collections import defaultdict
+
+csv_path = sys.argv[1]
+with open(csv_path, "r", encoding="utf-8", errors="replace") as f:
+    lines = [line.rstrip("\r\n") for line in f]
+
+aps = {}
+clients = []
+section = None
+
+for line in lines:
+    if not line.strip():
+        continue
+    if line.startswith("BSSID,"):
+        section = "AP"
+        continue
+    if line.startswith("Station MAC,"):
+        section = "CLIENT"
+        continue
+
+    row = next(csv.reader([line]))
+    if section == "AP" and len(row) >= 14:
+        bssid = row[0].strip().upper()
+        if len(bssid) == 17:
+            ch = row[3].strip()
+            priv = row[5].strip()
+            pwr = row[8].strip()
+            essid = row[13].strip() or "<Hidden SSID>"
+            aps[bssid] = {"essid": essid, "ch": ch, "priv": priv, "pwr": pwr}
+    elif section == "CLIENT" and len(row) >= 6:
+        sta = row[0].strip().upper()
+        if len(sta) == 17:
+            pwr = row[3].strip()
+            pkts = row[4].strip()
+            bssid = row[5].strip().upper()
+            probed = ",".join(c.strip() for c in row[6:] if c.strip())
+            clients.append({
+                "mac": sta,
+                "pwr": pwr,
+                "pkts": pkts,
+                "bssid": bssid,
+                "probed": probed
+            })
+
+def classify_mac(mac):
+    # Check bit 1 of the first octet (Locally Administered Address bit: second hex char in 2, 6, A, E)
+    second_nibble = mac[1].upper()
+    is_random = second_nibble in {"2", "6", "A", "E"}
+    if is_random:
+        return True, "\033[1;35m[RANDOMIZED / LAA MAC]\033[0m"
+    return False, "\033[1;32m[HARDWARE OUI]\033[0m"
+
+ap_clients = defaultdict(list)
+unassociated = []
+
+for c in clients:
+    if c["bssid"] in aps:
+        ap_clients[c["bssid"]].append(c)
+    else:
+        unassociated.append(c)
+
+total_clients = len(clients)
+rand_count = sum(1 for c in clients if classify_mac(c["mac"])[0])
+
+print("\n\033[1;34m====================================================================================\033[0m")
+print(f"\033[1m POST-SCAN WI-FI DEVICE & RANDOMIZATION REPORT\033[0m")
+print(f" Total APs Spotted: \033[1m{len(aps)}\033[0m | Total Client Devices: \033[1m{total_clients}\033[0m | Randomized MACs: \033[1;35m{rand_count}\033[0m")
+print("\033[1;34m====================================================================================\033[0m")
+
+# Sort APs by client count descending, then signal strength
+sorted_aps = sorted(aps.items(), key=lambda item: (-len(ap_clients[item[0]]), item[1]["essid"].lower()))
+
+for bssid, info in sorted_aps:
+    clist = ap_clients[bssid]
+    _, ap_mac_tag = classify_mac(bssid)
+    print(f"\n\033[1;36mAP: {info['essid']}\033[0m ({bssid}) {ap_mac_tag}")
+    print(f"    Channel: {info['ch']} | Signal: {info['pwr']} dBm | Security: {info['priv']} | \033[1mDevices Spotted: {len(clist)}\033[0m")
+    if clist:
+        for c in clist:
+            _, tag = classify_mac(c["mac"])
+            probe_str = f" | Probes: {c['probed']}" if c["probed"] else ""
+            print(f"      └─ Client: \033[1m{c['mac']}\033[0m | Pwr: {c['pwr']} dBm | Pkts: {c['pkts']} | {tag}{probe_str}")
+    else:
+        print("      └─ (No active client frames captured on this channel window)")
+
+if unassociated:
+    print(f"\n\033[1;33mUNASSOCIATED / PROBING CLIENTS (Not currently tied to a captured AP): {len(unassociated)}\033[0m")
+    for c in unassociated:
+        _, tag = classify_mac(c["mac"])
+        probe_str = f" | Looking for SSIDs: {c['probed']}" if c["probed"] else ""
+        print(f"  └─ Client: \033[1m{c['mac']}\033[0m | Pwr: {c['pwr']} dBm | Pkts: {c['pkts']} | {tag}{probe_str}")
+
+print("\n\033[1;34m====================================================================================\033[0m")
+PYEOF

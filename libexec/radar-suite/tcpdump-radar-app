@@ -1,0 +1,82 @@
+#!/usr/bin/env zsh
+
+SCRIPT_DIR=${0:A:h}
+LIBEXEC="${RADAR_LIBEXEC:-$SCRIPT_DIR}"
+source "$SCRIPT_DIR/radar-config.zsh" || exit 1
+REPORTS="${RADAR_REPORT_ROOT:-$HOME}/tcpdump-reports"
+
+BOLD=$'\e[1m'
+BLUE=$'\e[1;34m'
+GREEN=$'\e[1;32m'
+YELLOW=$'\e[1;33m'
+MAGENTA=$'\e[1;35m'
+CYAN=$'\e[1;36m'
+RED=$'\e[1;31m'
+RESET=$'\e[0m'
+
+MON_IF="${MON_IF:-wlan1}"
+MGMT_IF="${MGMT_IF:-wlan0}"
+
+clear
+echo "${BOLD}${BLUE}====================================================================${RESET}"
+echo "${BOLD} TCPDUMP RADAR — 2-STAGE MONITOR & THREAT HUNTER ($MON_IF + $MGMT_IF)${RESET}"
+echo "${BOLD}${BLUE}====================================================================${RESET}"
+echo ""
+echo "Select Operation:"
+echo "  ${GREEN}[1]${RESET} ${BOLD}SCAN 1 — 5-Minute Full Sweep (300s)${RESET} — Maps RF/Protocols, hunts LemonDuck/Cryptojack & builds Scan 2 plan"
+echo "  ${MAGENTA}[2]${RESET} ${BOLD}SCAN 2 — Targeted Deep-Dig Capture${RESET} — Locks onto Scan 1 flagged MACs/Channels/IPs for deep inspection"
+echo "  ${CYAN}[3]${RESET} ${BOLD}Query Historical SQLite Database${RESET} — View all tracked APs, devices, and threat alerts across runs"
+echo ""
+printf "Choice [1/2/3] (press ENTER for 1): "
+read -r CHOICE
+
+# tcpdump-radar switches the adapter back to managed mode when it exits. Put
+# it back in its monitor role afterwards, including after Ctrl+C.
+restore_monitor() {
+  echo "${BLUE}[*] Returning $MON_IF to monitor mode...${RESET}"
+  "$LIBEXEC/wifi-role" ensure-monitor "$MON_IF" \
+    || echo "${RED}[!] $MON_IF is not in monitor mode. Run: wifi-role ensure-monitor $MON_IF${RESET}"
+}
+
+if [[ "$CHOICE" != "3" ]]; then
+  "$LIBEXEC/wifi-role" ensure-monitor "$MON_IF" || exit 1
+  trap restore_monitor EXIT
+  trap 'exit 130' INT TERM HUP
+fi
+
+case "$CHOICE" in
+  2)
+    printf "Scan 2 duration in seconds (press ENTER for 180s): "
+    read -r DUR
+    DUR="${DUR:-180}"
+    sudo "$LIBEXEC/tcpdump-radar" --scan2 -t "$DUR" --wifi "$MON_IF" --lan "$MGMT_IF"
+    ;;
+  3)
+    DB="$REPORTS/recon_history.db"
+    if [[ ! -f "$DB" ]]; then
+      echo "${YELLOW}[!] No history database found yet. Run Scan 1 first.${RESET}"
+      exit 0
+    fi
+    python3 - "$DB" << 'PYEOF'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+cur = conn.cursor()
+print("\n\033[1;36m=== HISTORICAL ACCESS POINTS TRACKED ===\033[0m")
+for r in cur.execute("SELECT ssid, bssid, channel, capabilities, seen_count, last_seen FROM ap_history ORDER BY seen_count DESC LIMIT 25"):
+    print(f"  {r[0]:24s} | {r[1]} | CH:{r[2]:>3s} | {r[3]:11s} | Seen:{r[4]}x | Last:{r[5]}")
+print("\n\033[1;31m=== HISTORICAL THREAT & SPOOF ALERTS ===\033[0m")
+alerts = cur.execute("SELECT timestamp, severity, category, details FROM threat_events ORDER BY id DESC LIMIT 20").fetchall()
+if not alerts:
+    print("  \033[1;32mZero threat events recorded.\033[0m")
+else:
+    for a in alerts:
+        print(f"  [{a[0]}] [{a[1]}] {a[2]}: {a[3]}")
+PYEOF
+    ;;
+  *)
+    printf "Scan 1 duration in seconds (press ENTER for 300s = 5 min): "
+    read -r DUR
+    DUR="${DUR:-300}"
+    sudo "$LIBEXEC/tcpdump-radar" --scan1 -t "$DUR" --wifi "$MON_IF" --lan "$MGMT_IF"
+    ;;
+esac

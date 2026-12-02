@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Network Radar Suite - Miner
+Comment=Crypto-mining malware scanning
+Exec=@@RADAR@@ miner
+Icon=network-workgroup
+Terminal=true
+Categories=Network;

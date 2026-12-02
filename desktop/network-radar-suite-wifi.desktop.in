@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Network Radar Suite - Wi-Fi
+Comment=Wi-Fi access-point and client scanning
+Exec=@@RADAR@@ wifi
+Icon=network-workgroup
+Terminal=true
+Categories=Network;

@@ -1,0 +1,83 @@
+#!/usr/bin/env zsh
+
+SCRIPT_DIR=${0:A:h}
+LIBEXEC="${RADAR_LIBEXEC:-$SCRIPT_DIR}"
+source "$SCRIPT_DIR/radar-config.zsh" || exit 1
+REPORTS="${RADAR_REPORT_ROOT:-$HOME}/mgmt-reports"
+
+BOLD=$'\e[1m'
+BLUE=$'\e[1;34m'
+GREEN=$'\e[1;32m'
+YELLOW=$'\e[1;33m'
+MAGENTA=$'\e[1;35m'
+CYAN=$'\e[1;36m'
+RED=$'\e[1;31m'
+RESET=$'\e[0m'
+
+MON_IF="${MON_IF:-wlan1}"
+
+clear
+echo "${BOLD}${BLUE}====================================================================${RESET}"
+echo "${BOLD} MGMT RADAR — 802.11 MANAGEMENT FRAME MONITOR ($MON_IF)${RESET}"
+echo "${BOLD}${BLUE}====================================================================${RESET}"
+echo ""
+if ! ip link show "$MON_IF" >/dev/null 2>&1; then
+  echo "${RED}[!] $MON_IF not detected. Plug in your USB Wi-Fi adapter first.${RESET}"
+  exit 1
+fi
+
+echo "Select Output Mode:"
+echo "  ${CYAN}[1]${RESET} ${BOLD}Log-Only Mode (Silent Console)${RESET} — Saves every frame to log; prints only RED alerts"
+echo "  ${GREEN}[2]${RESET} ${BOLD}Live Colored Print + Log${RESET} — Streams color-coded management frames live & logs"
+echo "  ${YELLOW}[3]${RESET} ${BOLD}View / Print Saved Logs${RESET} — Inspect previous capture logs from ~/mgmt-reports/"
+echo ""
+printf "Choice [1/2/3] (press ENTER for 1): "
+read -r MODE_CHOICE
+
+if [[ "$MODE_CHOICE" == "3" ]]; then
+  echo ""
+  ls -lh --time-style=long-iso "$REPORTS/" 2>/dev/null || echo "No logs found yet."
+  LATEST_LOG=$(ls -t "$REPORTS"/mgmt_frames_*.log 2>/dev/null | head -n 1)
+  if [[ -n "$LATEST_LOG" ]]; then
+    echo ""
+    echo "${GREEN}[*] Showing last 40 lines of latest log (${LATEST_LOG}):${RESET}"
+    echo "--------------------------------------------------------------------"
+    tail -n 40 "$LATEST_LOG"
+  fi
+  exit 0
+fi
+
+printf "Filter on ONE specific device MAC/BSSID? (leave blank for ALL): "
+read -r TARGET_MAC
+
+printf "Lock to a specific channel? (e.g., 1, 6, 11, 36 — leave blank to auto-hop): "
+read -r TARGET_CH
+
+ARGS=("-i" "$MON_IF" "--notify")
+
+if [[ "$MODE_CHOICE" != "2" ]]; then
+  ARGS+=("--quiet")
+fi
+
+if [[ -n "$TARGET_MAC" ]]; then
+  ARGS+=("--mac" "$TARGET_MAC")
+fi
+
+if [[ -n "$TARGET_CH" ]]; then
+  ARGS+=("--channel" "$TARGET_CH")
+fi
+
+echo ""
+"$LIBEXEC/wifi-role" ensure-monitor "$MON_IF" || exit 1
+
+# mgmt-radar switches the adapter back to managed mode when it exits. Put it
+# back in its monitor role afterwards, including after Ctrl+C.
+restore_monitor() {
+  echo "${BLUE}[*] Returning $MON_IF to monitor mode...${RESET}"
+  "$LIBEXEC/wifi-role" ensure-monitor "$MON_IF" \
+    || echo "${RED}[!] $MON_IF is not in monitor mode. Run: wifi-role ensure-monitor $MON_IF${RESET}"
+}
+trap restore_monitor EXIT
+trap 'exit 130' INT TERM HUP
+
+sudo "$LIBEXEC/mgmt-radar" "${ARGS[@]}"

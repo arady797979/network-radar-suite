@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Network Radar Suite - DNS
+Comment=DNS integrity scanning
+Exec=@@RADAR@@ dns
+Icon=network-workgroup
+Terminal=true
+Categories=Network;

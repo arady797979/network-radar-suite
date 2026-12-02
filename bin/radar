@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+resolve_path() {
+  local path="$1" dir
+  while [[ -L "$path" ]]; do
+    dir="$(cd -P -- "$(dirname -- "$path")" && pwd)"
+    path="$(readlink -- "$path")"
+    [[ "$path" = /* ]] || path="$dir/$path"
+  done
+  dir="$(cd -P -- "$(dirname -- "$path")" && pwd)"
+  printf '%s/%s\n' "$dir" "$(basename -- "$path")"
+}
+
+SELF="$(resolve_path "${BASH_SOURCE[0]}")"
+BIN_DIR="$(dirname "$SELF")"
+REPO_ROOT="$(cd -P -- "$BIN_DIR/.." && pwd)"
+
+load_config() {
+  local user_config="${XDG_CONFIG_HOME:-$HOME/.config}/radar-suite/radar.conf"
+  local config=""
+
+  if [[ -n "${RADAR_CONFIG:-}" ]]; then
+    config="$RADAR_CONFIG"
+  elif [[ -r "$user_config" ]]; then
+    config="$user_config"
+  elif [[ -r /etc/radar-suite/radar.conf ]]; then
+    config="/etc/radar-suite/radar.conf"
+  fi
+
+  if [[ -n "$config" ]]; then
+    [[ -r "$config" ]] || {
+      printf 'radar: configuration is not readable: %s\n' "$config" >&2
+      exit 1
+    }
+    # Configuration is an administrator/user-owned shell assignment file.
+    # shellcheck disable=SC1090
+    source "$config"
+  fi
+
+  export MGMT_IF="${MGMT_IF:-wlan0}"
+  export MON_IF="${MON_IF:-wlan1}"
+  if [[ -n "${RADAR_REPORT_ROOT:-}" ]]; then
+    export RADAR_REPORT_ROOT
+  fi
+}
+
+load_config
+
+if [[ -n "${RADAR_LIBEXEC:-}" ]]; then
+  LIBEXEC="$RADAR_LIBEXEC"
+elif [[ -d "$REPO_ROOT/lib/radar-suite" ]]; then
+  LIBEXEC="$REPO_ROOT/lib/radar-suite"
+else
+  LIBEXEC="$REPO_ROOT/libexec/radar-suite"
+fi
+
+VERSION="0.1.0"
+if [[ -r "$REPO_ROOT/VERSION" ]]; then
+  VERSION="$(<"$REPO_ROOT/VERSION")"
+fi
+
+usage() {
+  cat <<'EOF'
+Usage: radar [command]
+
+Commands:
+  arp       ARP discovery and spoof monitor
+  device    IP and MAC intelligence
+  dns       DNS integrity scanner
+  mgmt      802.11 management-frame monitor
+  miner     Crypto-mining malware scanner
+  tcpdump   Packet capture and threat hunter
+  wifi      Wi-Fi access-point and client scanner
+  status    Show Wi-Fi role status
+  doctor    Run radar-doctor
+  version   Show version
+  help      Show this help
+EOF
+}
+
+run_app() {
+  local app="$1"
+  [[ -x "$LIBEXEC/$app" ]] || {
+    printf 'radar: executable not found: %s\n' "$LIBEXEC/$app" >&2
+    exit 127
+  }
+  exec "$LIBEXEC/$app"
+}
+
+interactive() {
+  cat <<'EOF'
+Network Radar Suite
+
+  1) ARP radar
+  2) Device radar
+  3) DNS radar
+  4) Management-frame radar
+  5) Miner radar
+  6) Tcpdump radar
+  7) Wi-Fi radar
+  8) Wi-Fi status
+  9) Doctor
+  0) Exit
+EOF
+  printf 'Choice [0-9]: '
+  read -r choice
+  case "$choice" in
+    1) run_app arp-radar-app ;;
+    2) run_app device-radar-app ;;
+    3) run_app dns-radar-app ;;
+    4) run_app mgmt-radar-app ;;
+    5) run_app miner-radar-app ;;
+    6) run_app tcpdump-radar-app ;;
+    7) run_app wifi-radar-app ;;
+    8) exec "$LIBEXEC/wifi-role" status ;;
+    9) run_doctor ;;
+    0) exit 0 ;;
+    *) printf 'radar: invalid choice: %s\n' "$choice" >&2; exit 2 ;;
+  esac
+}
+
+run_doctor() {
+  local doctor
+  for doctor in "$BIN_DIR/radar-doctor" "$REPO_ROOT/radar-doctor"; do
+    if [[ -x "$doctor" ]]; then
+      exec "$doctor"
+    fi
+  done
+  printf 'radar: radar-doctor not found beside %s or in %s\n' "$BIN_DIR" "$REPO_ROOT" >&2
+  exit 127
+}
+
+command="${1:-}"
+case "$command" in
+  "") interactive ;;
+  arp) run_app arp-radar-app ;;
+  device) run_app device-radar-app ;;
+  dns) run_app dns-radar-app ;;
+  mgmt) run_app mgmt-radar-app ;;
+  miner) run_app miner-radar-app ;;
+  tcpdump) run_app tcpdump-radar-app ;;
+  wifi) run_app wifi-radar-app ;;
+  status)
+    [[ -x "$LIBEXEC/wifi-role" ]] || {
+      printf 'radar: executable not found: %s\n' "$LIBEXEC/wifi-role" >&2
+      exit 127
+    }
+    exec "$LIBEXEC/wifi-role" status
+    ;;
+  doctor) run_doctor ;;
+  version|--version) printf 'radar %s\n' "$VERSION" ;;
+  help|--help|-h) usage ;;
+  *) printf 'radar: unknown command: %s\n\n' "$command" >&2; usage >&2; exit 2 ;;
+esac

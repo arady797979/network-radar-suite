@@ -1,0 +1,13 @@
+# Shared runtime dependencies (Debian package names), one per line.
+bash
+ca-certificates
+curl
+iproute2
+jq
+less
+libnotify-bin
+openssl
+procps
+python3
+sudo
+zsh

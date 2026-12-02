@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# Central Wi-Fi role helper.
+# Managed radio: MGMT_IF (default wlan0) — NetworkManager owns it.
+# Monitor radio: MON_IF (default wlan1) — always monitor, never probed.
+set -euo pipefail
+
+if [[ -n "${WIFI_ROLES_CONF:-}" ]]; then
+  CONF="$WIFI_ROLES_CONF"
+elif [[ -r "$HOME/.config/radar-suite/radar.conf" ]]; then
+  CONF="$HOME/.config/radar-suite/radar.conf"
+elif [[ -r /etc/radar-suite/radar.conf ]]; then
+  CONF="/etc/radar-suite/radar.conf"
+else
+  CONF="/etc/wifi-roles.conf"
+fi
+if [[ -r "$CONF" ]]; then
+  # shellcheck disable=SC1090
+  . "$CONF"
+fi
+
+MGMT_IF="${MGMT_IF:-wlan0}"
+MON_IF="${MON_IF:-wlan1}"
+MON_MAC="${MON_MAC:-}"
+
+IW="$(command -v iw || true)";       IW="${IW:-/usr/sbin/iw}"
+IP="$(command -v ip || true)";       IP="${IP:-/usr/sbin/ip}"
+NMCLI="$(command -v nmcli || true)"; NMCLI="${NMCLI:-/usr/bin/nmcli}"
+RFKILL="$(command -v rfkill || true)"; RFKILL="${RFKILL:-/usr/sbin/rfkill}"
+SYSTEMCTL="$(command -v systemctl || true)"; SYSTEMCTL="${SYSTEMCTL:-/usr/bin/systemctl}"
+
+die() { printf 'wifi-role: %s\n' "$*" >&2; exit 1; }
+
+need_iface() {
+  [[ -d "/sys/class/net/$1" ]] || die "interface $1 not found"
+}
+
+as_root() {
+  if [[ $EUID -eq 0 ]]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+mode_of() {
+  "$IW" dev "$1" info 2>/dev/null \
+    | awk '/^[[:space:]]*type[[:space:]]/{print $2; exit}'
+}
+
+is_up() {
+  "$IP" -o link show "$1" 2>/dev/null | grep -qE '<[^>]*\bUP\b'
+}
+
+radio_on() {
+  as_root "$RFKILL" unblock wifi 2>/dev/null || true
+  "$NMCLI" radio wifi on >/dev/null 2>&1 || true
+}
+
+require_up() {
+  # Per-run temp file: a fixed /tmp name breaks once another user owns it.
+  local iface="$1" err
+  err="$(mktemp)"
+  if ! as_root "$IP" link set "$iface" up 2>"$err"; then
+    printf 'wifi-role: cannot bring %s up: %s\n' "$iface" "$(cat "$err")" >&2
+    rm -f "$err"
+    "$RFKILL" list 2>/dev/null | grep -A2 -E 'Wireless LAN' >&2 || true
+    exit 1
+  fi
+  rm -f "$err"
+}
+
+show_iface() {
+  local iface="$1" addrs
+  printf '\n== %s ==\n' "$iface"
+  if [[ ! -d "/sys/class/net/$iface" ]]; then
+    echo "not present"
+    return 0
+  fi
+  "$IW" dev "$iface" info 2>/dev/null | sed -n '1,6p' || true
+  "$IP" -br link show "$iface" 2>/dev/null || true
+  addrs="$("$IP" -o addr show dev "$iface" 2>/dev/null | awk '{print $3, $4}')" || true
+  if [[ -n "$addrs" ]]; then
+    printf '%s\n' "$addrs" | sed 's/^/ip addr: /'
+  else
+    echo "ip addr: none"
+  fi
+}
+
+show_default_route() {
+  local routes
+  echo "== default route =="
+  routes="$("$IP" route show default 2>/dev/null; "$IP" -6 route show default 2>/dev/null)" || true
+  if [[ -z "$routes" ]]; then
+    echo "none"
+    return 0
+  fi
+  printf '%s\n' "$routes"
+  if ! grep -qE "dev ${MGMT_IF}( |\$)" <<<"$routes"; then
+    echo "note: no default route via $MGMT_IF"
+  fi
+}
+
+status() {
+  echo "== radio =="
+  "$NMCLI" radio 2>/dev/null || true
+  echo
+  echo "== rfkill =="
+  "$RFKILL" list 2>/dev/null | grep -A2 -E 'Wireless LAN' || echo "no wireless rfkill entries"
+  show_iface "$MGMT_IF"
+  show_iface "$MON_IF"
+  echo
+  show_default_route
+  echo
+  echo "== monitor service =="
+  "$SYSTEMCTL" is-enabled "wlan1-monitor@${MON_IF}.service" 2>/dev/null || echo "not enabled"
+  "$SYSTEMCTL" is-active "wlan1-monitor@${MON_IF}.service" 2>/dev/null || echo "not active"
+  echo
+  echo "== stray capture =="
+  pgrep -a airodump-ng 2>/dev/null || echo "none"
+}
+
+scan_print() {
+  awk '
+    function row() {
+      if (bssid == "") return
+      printf "%-24.24s | %-4s | %-10s | %s\n", \
+        (ssid == "" ? "<HIDDEN>" : ssid), ch, sig, bssid
+    }
+    BEGIN {
+      printf "%-24s | %-4s | %-10s | %s\n", "SSID", "CH", "SIGNAL", "BSSID"
+    }
+    /^BSS / {
+      row()
+      bssid = $2
+      sub(/\(.*/, "", bssid)
+      ssid = ""; sig = "?"; ch = "?"
+      next
+    }
+    /^[[:space:]]*SSID:/ {
+      sub(/^[[:space:]]*SSID:[[:space:]]*/, "")
+      ssid = $0
+      next
+    }
+    /^[[:space:]]*signal:/ { sig = $2 }
+    /^[[:space:]]*\*?[[:space:]]*primary channel:/ { ch = $4 }
+    END { row() }
+  '
+}
+
+scan_details_print() {
+  awk '
+    function row() {
+      if (bssid == "") return
+      if (ssid == "") ssid = "<HIDDEN>"
+      if (sec == "") sec = "OPEN"
+      printf "%-26.26s | %-17s | %-4s | %-8s | %-9s | %s\n", \
+        ssid, bssid, ch, freq, sig, sec
+    }
+    BEGIN {
+      printf "%-26s | %-17s | %-4s | %-8s | %-9s | %s\n", \
+        "SSID", "BSSID (MAC)", "CH", "FREQ", "SIGNAL", "SECURITY"
+      print "----------------------------------------------------------------------------------------------------"
+    }
+    /^BSS / {
+      row()
+      bssid = $2
+      sub(/\(.*/, "", bssid)
+      ssid = ""; ch = "?"; freq = "?"; sig = "?"; sec = ""
+      next
+    }
+    /^[[:space:]]*SSID:/ {
+      sub(/^[[:space:]]*SSID:[[:space:]]*/, "")
+      ssid = $0
+      next
+    }
+    /^[[:space:]]*freq:/ { freq = $2 }
+    /^[[:space:]]*signal:/ { sig = $2 " dBm" }
+    /^[[:space:]]*\*?[[:space:]]*primary channel:/ { ch = $4 }
+    /^[[:space:]]*RSN:/ { sec = (sec == "" ? "WPA2/WPA3" : sec "+WPA2/WPA3") }
+    /^[[:space:]]*WPA:/ { sec = (sec == "" ? "WPA" : sec "+WPA") }
+    END { row() }
+  '
+}
+
+scan() {
+  local how="$1" iface="${2:-$MGMT_IF}" out err
+  need_iface "$iface"
+  radio_on
+  require_up "$iface"
+
+  out="$(mktemp)"
+  err="$(mktemp)"
+  trap 'rm -f "$out" "$err"' RETURN
+
+  case "$how" in
+    active)  as_root "$IW" dev "$iface" scan >"$out" 2>"$err" ;;
+    passive) as_root "$IW" dev "$iface" scan passive >"$out" 2>"$err" ;;
+    *) die "scan mode must be active or passive" ;;
+  esac || { cat "$err" >&2; exit 1; }
+
+  if ! grep -q '^BSS ' "$out"; then
+    grep -v '^[[:space:]]*$' "$out" >&2 || true
+    die "no BSS entries returned (radio blocked, interface down, or unsupported scan mode)"
+  fi
+  scan_print <"$out"
+}
+
+scan_details() {
+  local iface="${1:-$MGMT_IF}" out err
+  need_iface "$iface"
+  radio_on
+  require_up "$iface"
+
+  out="$(mktemp)"
+  err="$(mktemp)"
+  trap 'rm -f "$out" "$err"' RETURN
+
+  if ! as_root "$IW" dev "$iface" scan >"$out" 2>"$err"; then
+    cat "$err" >&2
+    exit 1
+  fi
+  scan_details_print <"$out"
+}
+
+monitor() {
+  local iface="${1:-$MON_IF}" addr
+  need_iface "$iface"
+  radio_on
+
+  addr="$(cat "/sys/class/net/$iface/address")"
+  if [[ -n "$MON_MAC" && "$addr" != "$MON_MAC" ]]; then
+    printf 'wifi-role: warning: %s MAC %s does not match MON_MAC %s (continuing)\n' \
+      "$iface" "$addr" "$MON_MAC" >&2
+  fi
+
+  if [[ "$(mode_of "$iface")" == "monitor" ]] && is_up "$iface"; then
+    echo "$iface already monitor/up"
+    show_iface "$iface"
+    return
+  fi
+
+  as_root "$IP" link set "$iface" down
+  as_root "$IW" dev "$iface" set type monitor
+  as_root "$IP" link set "$iface" up
+  show_iface "$iface"
+}
+
+managed() {
+  local iface="${1:-$MGMT_IF}"
+  need_iface "$iface"
+  as_root "$IW" dev "$iface" disconnect 2>/dev/null || true
+  as_root "$IP" link set "$iface" down
+  as_root "$IW" dev "$iface" set type managed
+  as_root "$IP" link set "$iface" up
+  show_iface "$iface"
+}
+
+ensure_monitor() {
+  local iface="${1:-$MON_IF}" unit
+  need_iface "$iface"
+  if [[ "$(mode_of "$iface")" == "monitor" ]] && is_up "$iface"; then
+    return 0
+  fi
+
+  unit="wlan1-monitor@${iface}.service"
+  if "$SYSTEMCTL" cat "$unit" >/dev/null 2>&1; then
+    as_root "$SYSTEMCTL" restart "$unit"
+    [[ "$(mode_of "$iface")" == "monitor" ]] && is_up "$iface"
+  else
+    monitor "$iface"
+  fi
+}
+
+unblock() {
+  as_root "$RFKILL" unblock wifi || true
+  "$NMCLI" radio wifi on || true
+  "$NMCLI" radio
+}
+
+usage() {
+  cat <<'USAGE'
+Usage: wifi-role <command> [interface]
+
+Commands:
+  status                 Show radio, rfkill, interfaces, IP addresses,
+                         default route and monitor service state
+  unblock                Unblock Wi-Fi and enable NetworkManager radio
+  scan active [iface]    Active scan, formatted table (default MGMT_IF)
+  scan passive [iface]   Passive scan, formatted table (default MGMT_IF)
+  scan-details [iface]   Active scan with frequency and security columns
+  monitor [iface]        Put interface in monitor mode (default MON_IF)
+  managed [iface]        Put interface in managed mode (default MGMT_IF)
+  ensure-monitor [iface] Restart wlan1-monitor@ unit if needed (default MON_IF)
+
+Config order: WIFI_ROLES_CONF, ~/.config/radar-suite/radar.conf,
+              /etc/radar-suite/radar.conf, /etc/wifi-roles.conf
+USAGE
+}
+
+cmd="${1:-status}"
+[[ $# -gt 0 ]] && shift
+
+case "$cmd" in
+  status)          status ;;
+  unblock)         unblock ;;
+  scan)            scan "${1:-active}" "${2:-}" ;;
+  scan-details)    scan_details "${1:-}" ;;
+  monitor)         monitor "${1:-}" ;;
+  managed)         managed "${1:-}" ;;
+  ensure-monitor)  ensure_monitor "${1:-}" ;;
+  help|-h|--help)  usage ;;
+  *)               usage >&2; exit 1 ;;
+esac

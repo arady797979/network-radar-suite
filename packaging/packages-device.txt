@@ -1,0 +1,10 @@
+# Device, ARP, and DNS analysis dependencies.
+dnsutils
+geoip-bin
+ieee-data
+net-tools
+nmap
+python3-dnspython
+python3-scapy
+traceroute
+whois

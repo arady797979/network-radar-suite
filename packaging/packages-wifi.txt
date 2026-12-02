@@ -1,0 +1,5 @@
+# Wireless interface control and survey dependencies.
+aircrack-ng
+iw
+network-manager
+rfkill

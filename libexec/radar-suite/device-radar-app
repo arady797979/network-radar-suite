@@ -1,0 +1,147 @@
+#!/usr/bin/env zsh
+# Device Radar - menu launcher for the device-radar engine.
+
+SCRIPT_DIR=${0:A:h}
+LIBEXEC="${RADAR_LIBEXEC:-$SCRIPT_DIR}"
+source "$SCRIPT_DIR/radar-config.zsh" || exit 1
+
+BOLD=$'\e[1m'
+BLUE=$'\e[1;34m'
+GREEN=$'\e[1;32m'
+YELLOW=$'\e[1;33m'
+CYAN=$'\e[1;36m'
+RED=$'\e[1;31m'
+RESET=$'\e[0m'
+
+ENGINE="$LIBEXEC/device-radar"
+REPORTS="${RADAR_REPORT_ROOT:-$HOME}/device-reports"
+
+# Offer to install anything missing. The engine uses pkexec from the GUI
+# (one polkit prompt) and sudo from a plain TTY.
+check_deps() {
+  local missing=()
+  local t
+  for t in jq curl python3 nmap whois dig traceroute geoiplookup openssl; do
+    command -v "$t" >/dev/null 2>&1 || missing+=("$t")
+  done
+  if (( ${#missing} > 0 )); then
+    echo "${YELLOW}[!] Missing tools: ${missing[*]}${RESET}"
+    printf "Install them now with pkexec? [Y/n]: "
+    read -r REPLY
+    if [[ ! "$REPLY" =~ ^[Nn] ]]; then
+      "$ENGINE" --install || echo "${RED}[!] Install did not complete.${RESET}"
+    fi
+    echo ""
+  fi
+}
+
+clear
+echo "${BOLD}${BLUE}====================================================================${RESET}"
+echo "${BOLD} DEVICE RADAR — IP & MAC INTELLIGENCE${RESET}"
+echo "${BOLD}${BLUE}====================================================================${RESET}"
+echo ""
+echo "Sources: ipinfo/ip-api/ipwho.is, registry whois, RDAP, reverse DNS,"
+echo "         offline GeoIP, ARP/neighbour table, optional nmap/TLS/traceroute."
+echo ""
+check_deps
+echo "Select Scan Mode:"
+echo "  ${GREEN}[1]${RESET} ${BOLD}IP only${RESET}      — location, ASN/org, whois, PTR, RDAP"
+echo "  ${CYAN}[2]${RESET} ${BOLD}MAC only${RESET}     — vendor, flags, LAN presence, discovery"
+echo "  ${YELLOW}[3]${RESET} ${BOLD}IP + MAC${RESET}     — both sections plus same-host correlation"
+echo "  ${BLUE}[4]${RESET} ${BOLD}View reports${RESET} — browse previous JSON reports"
+echo ""
+printf "Choice [1-4] (press ENTER for 1): "
+read -r MODE
+MODE="${MODE:-1}"
+
+if [[ "$MODE" == "4" ]]; then
+  echo ""
+  if [[ ! -d "$REPORTS" ]]; then
+    echo "${YELLOW}[!] No reports yet. Run a scan first.${RESET}"
+    exit 0
+  fi
+  ls -lht "$REPORTS"/*.json 2>/dev/null | head -n 15 || echo "No JSON reports found."
+  echo ""
+  printf "Open the latest report in a pager? [Y/n]: "
+  read -r OPEN
+  if [[ ! "$OPEN" =~ ^[Nn] ]]; then
+    if [[ -f "$REPORTS/latest.json" ]]; then
+      jq . "$REPORTS/latest.json" 2>/dev/null | less -R
+    else
+      echo "${YELLOW}[!] latest.json not found.${RESET}"
+    fi
+  fi
+  exit 0
+fi
+
+IP=""
+MAC=""
+case "$MODE" in
+  1|3)
+    printf "IP address (IPv4/IPv6): "
+    read -r IP
+    ;;
+esac
+case "$MODE" in
+  2|3)
+    printf "MAC address: "
+    read -r MAC
+    ;;
+esac
+
+if [[ -z "$IP" && -z "$MAC" ]]; then
+  echo "${RED}[!] Nothing to scan: give an IP, a MAC, or both.${RESET}"
+  exit 1
+fi
+
+ARGS=(--no-prompt)
+[[ -n "$IP" ]] && ARGS+=(--ip "$IP")
+[[ -n "$MAC" ]] && ARGS+=(--mac "$MAC")
+
+echo ""
+printf "Deep port scan (nmap top 200 + service detection)? [y/N]: "
+read -r ANS
+[[ "$ANS" =~ ^[Yy] ]] && ARGS+=(--scan)
+
+printf "Traceroute the IP? [y/N]: "
+read -r ANS
+if [[ "$ANS" =~ ^[Yy] ]]; then
+  if [[ -n "$IP" ]]; then
+    ARGS+=(--trace)
+  else
+    echo "${YELLOW}[!] No IP given; skipping traceroute.${RESET}"
+  fi
+fi
+
+printf "Read TLS certificate on port 443? [y/N]: "
+read -r ANS
+if [[ "$ANS" =~ ^[Yy] ]]; then
+  if [[ -n "$IP" ]]; then
+    ARGS+=(--tls)
+  else
+    echo "${YELLOW}[!] No IP given; skipping TLS.${RESET}"
+  fi
+fi
+
+if [[ -n "$MAC" ]]; then
+  printf "Sweep the local LAN for this MAC? [y/N]: "
+  read -r ANS
+  [[ "$ANS" =~ ^[Yy] ]] && ARGS+=(--discover)
+fi
+
+printf "Include raw whois text in the report? [y/N]: "
+read -r ANS
+[[ "$ANS" =~ ^[Yy] ]] && ARGS+=(--raw)
+
+echo ""
+echo "${CYAN}[*] Running Device Radar...${RESET}"
+echo ""
+"$ENGINE" "${ARGS[@]}"
+STATUS=$?
+
+echo ""
+if (( STATUS == 0 )); then
+  echo "${GREEN}[*] Done. JSON above; reports in $REPORTS (latest.json is the newest).${RESET}"
+else
+  echo "${RED}[!] Finished with exit code $STATUS.${RESET}"
+fi

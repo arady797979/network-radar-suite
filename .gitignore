@@ -1,0 +1,45 @@
+# Runtime output
+reports/
+captures/
+logs/
+dbs/
+*.pcap
+*.pcapng
+*.log
+*.sqlite
+*.sqlite3
+*.db
+
+# Local environments and caches
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+
+# Generated and local configuration
+config/radar.conf
+config/generated/
+generated/
+*.generated
+
+# Credentials and private key material
+keys/
+*.key
+*.pem
+*.p12
+*.pfx
+*.kdbx
+
+# Editor and OS state
+.idea/
+.vscode/
+*~
+.DS_Store

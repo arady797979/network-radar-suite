@@ -1,0 +1,50 @@
+#!/usr/bin/env zsh
+
+SCRIPT_DIR=${0:A:h}
+LIBEXEC="${RADAR_LIBEXEC:-$SCRIPT_DIR}"
+source "$SCRIPT_DIR/radar-config.zsh" || exit 1
+
+BOLD=$'\e[1m'
+BLUE=$'\e[1;34m'
+GREEN=$'\e[1;32m'
+YELLOW=$'\e[1;33m'
+CYAN=$'\e[1;36m'
+RESET=$'\e[0m'
+
+MGMT_IF="${MGMT_IF:-wlan0}"
+
+clear
+echo "${BOLD}${BLUE}====================================================================${RESET}"
+echo "${BOLD} ARP RADAR — LAYER 2 DISCOVERY & SPOOF MONITOR ($MGMT_IF)${RESET}"
+echo "${BOLD}${BLUE}====================================================================${RESET}"
+echo ""
+echo "Select Scan Mode:"
+echo "  ${GREEN}[1]${RESET} ${BOLD}Silent Passive Listen (Default)${RESET} — 0 packets sent; listens to natural ARP traffic"
+echo "  ${YELLOW}[2]${RESET} ${BOLD}Active Broadcast Sweep + Watch${RESET} — Sends ARP requests across subnet, then watches"
+echo "  ${CYAN}[3]${RESET} ${BOLD}Instant Active Snapshot (--once)${RESET} — Sweeps subnet, saves report, and exits"
+echo ""
+printf "Choice [1/2/3] (press ENTER for 1): "
+read -r MODE_CHOICE
+
+printf "Enable continuous live event logging to ~/arp-reports/arp_live_events.log? [y/N]: "
+read -r LOG_CHOICE
+
+ARGS=("-i" "$MGMT_IF")
+
+case "$MODE_CHOICE" in
+  2)
+    ARGS+=("--active")
+    ;;
+  3)
+    ARGS+=("--active" "--once")
+    ;;
+  *)
+    ;;
+esac
+
+if [[ "$LOG_CHOICE" =~ ^[Yy]$ ]]; then
+  ARGS+=("--log")
+fi
+
+echo ""
+sudo "$LIBEXEC/arp-radar" "${ARGS[@]}"

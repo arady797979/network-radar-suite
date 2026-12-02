@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+set -u
+
+usage() {
+  cat <<'EOF'
+Usage: radar-doctor [--json] [--help]
+
+Check whether Network Radar Suite can run on this host. The command performs
+read-only local checks and never contacts the network.
+EOF
+}
+
+json=0
+case "${1:-}" in
+  "") ;;
+  --json) json=1 ;;
+  --help|-h) usage; exit 0 ;;
+  *) printf 'radar-doctor: unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+esac
+if (($# > 1)); then
+  printf 'radar-doctor: too many arguments\n' >&2
+  usage >&2
+  exit 2
+fi
+
+declare -a levels=() names=() messages=()
+failures=0
+
+add_result() {
+  local level="$1" name="$2" message="$3"
+  levels+=("$level")
+  names+=("$name")
+  messages+=("$message")
+  [[ "$level" != fail ]] || failures=$((failures + 1))
+}
+
+json_string() {
+  local value="$1"
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//$'\n'/\\n}
+  value=${value//$'\r'/\\r}
+  value=${value//$'\t'/\\t}
+  printf '"%s"' "$value"
+}
+
+config_value() {
+  local key="$1" line value
+  [[ -n "${config_file:-}" && -r "$config_file" ]] || return 1
+  line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$config_file" 2>/dev/null | tail -n 1)" || return 1
+  value="${line#*=}"
+  value="${value%%[[:space:]]#*}"
+  value="${value#\"}"; value="${value%\"}"
+  value="${value#\'}"; value="${value%\'}"
+  [[ "$value" != *'$('* && "$value" != *'`'* ]] || return 1
+  printf '%s' "$value"
+}
+
+config_default_value() {
+  local key="$1" line value
+  [[ -n "${config_file:-}" && -r "$config_file" ]] || return 1
+  line="$(grep -E '^[[:space:]]*:' "$config_file" 2>/dev/null | grep -F "\${${key}:=" | tail -n 1)" || return 1
+  value="${line#*:=}"
+  value="${value%%\}*}"
+  [[ "$value" != *'$('* && "$value" != *'`'* ]] || return 1
+  printf '%s' "$value"
+}
+
+user_config="${XDG_CONFIG_HOME:-$HOME/.config}/radar-suite/radar.conf"
+config_file=""
+config_source="defaults"
+if [[ -n "${RADAR_CONFIG:-}" ]]; then
+  config_file="$RADAR_CONFIG"
+  config_source="RADAR_CONFIG"
+elif [[ -r "$user_config" ]]; then
+  config_file="$user_config"
+  config_source="user"
+elif [[ -r /etc/radar-suite/radar.conf ]]; then
+  config_file="/etc/radar-suite/radar.conf"
+  config_source="system"
+fi
+
+mgmt_explicit=0
+mon_explicit=0
+mgmt_from_env=0; [[ -z "${MGMT_IF+x}" ]] || mgmt_from_env=1
+mon_from_env=0; [[ -z "${MON_IF+x}" ]] || mon_from_env=1
+report_from_env=0; [[ -z "${RADAR_REPORT_ROOT+x}" ]] || report_from_env=1
+terminal_from_env=0; [[ -z "${TERMINAL+x}" ]] || terminal_from_env=1
+mgmt_required_from_env=0; [[ -z "${MGMT_IF_REQUIRED+x}" ]] || mgmt_required_from_env=1
+mon_required_from_env=0; [[ -z "${MON_IF_REQUIRED+x}" ]] || mon_required_from_env=1
+MGMT_IF="${MGMT_IF:-}"
+MON_IF="${MON_IF:-}"
+RADAR_REPORT_ROOT="${RADAR_REPORT_ROOT:-}"
+TERMINAL="${TERMINAL:-}"
+MGMT_IF_REQUIRED="${MGMT_IF_REQUIRED:-false}"
+MON_IF_REQUIRED="${MON_IF_REQUIRED:-false}"
+[[ -n "$MGMT_IF" ]] && mgmt_explicit=1
+[[ -n "$MON_IF" ]] && mon_explicit=1
+
+if [[ -n "$config_file" ]]; then
+  if [[ -r "$config_file" ]]; then
+    add_result ok config "readable $config_source config: $config_file"
+    if ((mgmt_from_env == 0)); then
+      if value="$(config_value MGMT_IF)"; then MGMT_IF="$value"; mgmt_explicit=1
+      elif [[ -z "$MGMT_IF" ]] && value="$(config_default_value MGMT_IF)"; then MGMT_IF="$value"; fi
+    fi
+    if ((mon_from_env == 0)); then
+      if value="$(config_value MON_IF)"; then MON_IF="$value"; mon_explicit=1
+      elif [[ -z "$MON_IF" ]] && value="$(config_default_value MON_IF)"; then MON_IF="$value"; fi
+    fi
+    if ((report_from_env == 0)); then
+      if value="$(config_value RADAR_REPORT_ROOT)"; then RADAR_REPORT_ROOT="$value"
+      elif [[ -z "$RADAR_REPORT_ROOT" ]] && value="$(config_default_value RADAR_REPORT_ROOT)"; then RADAR_REPORT_ROOT="$value"; fi
+    fi
+    if ((terminal_from_env == 0)); then
+      if value="$(config_value TERMINAL)"; then TERMINAL="$value"
+      elif [[ -z "$TERMINAL" ]] && value="$(config_default_value TERMINAL)"; then TERMINAL="$value"; fi
+    fi
+    if ((mgmt_required_from_env == 0)) && value="$(config_value MGMT_IF_REQUIRED)"; then MGMT_IF_REQUIRED="$value"; fi
+    if ((mon_required_from_env == 0)) && value="$(config_value MON_IF_REQUIRED)"; then MON_IF_REQUIRED="$value"; fi
+  else
+    add_result fail config "$config_source config is not readable: $config_file"
+  fi
+else
+  if [[ -e "$user_config" && ! -r "$user_config" ]]; then
+    add_result warn config "user config exists but is unreadable: $user_config"
+  else
+    add_result ok config "using built-in defaults"
+  fi
+fi
+
+MGMT_IF="${MGMT_IF:-wlan0}"
+MON_IF="${MON_IF:-wlan1}"
+TERMINAL="${TERMINAL:-x-terminal-emulator}"
+RADAR_REPORT_ROOT="${RADAR_REPORT_ROOT:-$HOME}"
+
+os_name="$(uname -s 2>/dev/null || printf unknown)"
+if [[ "$os_name" != Linux ]]; then
+  add_result fail os "unsupported operating system: $os_name"
+elif [[ -r /etc/os-release ]]; then
+  os_id="$(awk -F= '$1 == "ID" {gsub(/^["\047]|["\047]$/, "", $2); print $2; exit}' /etc/os-release)"
+  os_id="${os_id:-unknown}"
+  case "$os_id" in
+    debian|kali) add_result ok os "supported Linux distribution: $os_id" ;;
+    *) add_result warn os "Linux distribution is best effort: $os_id" ;;
+  esac
+else
+  add_result warn os "Linux detected; distribution could not be identified"
+fi
+
+for cmd in bash zsh python3 ip jq; do
+  if command -v "$cmd" >/dev/null 2>&1; then
+    add_result ok "command:$cmd" "found $(command -v "$cmd")"
+  else
+    add_result fail "command:$cmd" "required command not found"
+  fi
+done
+for cmd in curl dig nmap tcpdump tshark iw rfkill nmcli notify-send; do
+  if command -v "$cmd" >/dev/null 2>&1; then
+    add_result ok "command:$cmd" "found $(command -v "$cmd")"
+  else
+    add_result warn "command:$cmd" "optional or feature-specific command not found"
+  fi
+done
+
+if command -v python3 >/dev/null 2>&1; then
+  py_version="$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>/dev/null || true)"
+  if python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 9))' 2>/dev/null; then
+    add_result ok python "Python $py_version (3.9 or newer)"
+  else
+    add_result fail python "Python ${py_version:-unknown} is older than 3.9"
+  fi
+  for module in scapy dns; do
+    if python3 -c "import $module" >/dev/null 2>&1; then
+      add_result ok "python:$module" "module is importable"
+    else
+      add_result warn "python:$module" "feature-specific module is not importable"
+    fi
+  done
+fi
+
+check_interface() {
+  local role="$1" iface="$2" explicit="$3" required="$4" level
+  if command -v ip >/dev/null 2>&1 && ip link show "$iface" >/dev/null 2>&1; then
+    add_result ok "interface:$role" "$iface is present"
+    if command -v iw >/dev/null 2>&1; then
+      mode="$(iw dev "$iface" info 2>/dev/null | awk '$1 == "type" {print $2; exit}')"
+      [[ -z "$mode" ]] || add_result ok "mode:$role" "$iface mode is $mode"
+    fi
+  else
+    level=warn
+    case "$required" in true|yes|1) level=fail ;; esac
+    if [[ "$explicit" -eq 1 ]]; then
+      add_result "$level" "interface:$role" "configured interface $iface is not present"
+    else
+      add_result warn "interface:$role" "default interface $iface is not present (hardware is optional)"
+    fi
+  fi
+}
+check_interface managed "$MGMT_IF" "$mgmt_explicit" "$MGMT_IF_REQUIRED"
+check_interface monitor "$MON_IF" "$mon_explicit" "$MON_IF_REQUIRED"
+
+report_parent="$RADAR_REPORT_ROOT"
+while [[ ! -e "$report_parent" && "$report_parent" != / ]]; do report_parent="$(dirname "$report_parent")"; done
+if [[ -d "$report_parent" && -w "$report_parent" ]]; then
+  add_result ok reports "report root is writable or creatable: $RADAR_REPORT_ROOT"
+else
+  add_result fail reports "report root is not writable: $RADAR_REPORT_ROOT"
+fi
+
+terminal_cmd="${TERMINAL%% *}"
+if command -v "$terminal_cmd" >/dev/null 2>&1; then
+  add_result ok terminal "terminal command found: $terminal_cmd"
+else
+  add_result warn terminal "optional terminal command not found: $terminal_cmd"
+fi
+if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+  add_result ok desktop "desktop session detected"
+else
+  add_result warn desktop "no desktop session detected; command-line use is available"
+fi
+
+if ((json)); then
+  printf '{"usable":%s,"failures":%d,"checks":[' "$([[ $failures -eq 0 ]] && printf true || printf false)" "$failures"
+  for ((i = 0; i < ${#levels[@]}; i++)); do
+    ((i == 0)) || printf ','
+    printf '{"status":'; json_string "${levels[$i]}"
+    printf ',"name":'; json_string "${names[$i]}"
+    printf ',"message":'; json_string "${messages[$i]}"
+    printf '}'
+  done
+  printf ']}\n'
+else
+  for ((i = 0; i < ${#levels[@]}; i++)); do
+    printf '[%s] %s: %s\n' "${levels[$i]}" "${names[$i]}" "${messages[$i]}"
+  done
+fi
+
+((failures == 0)) && exit 0
+exit 1

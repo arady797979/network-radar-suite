@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Network Radar Suite - Device
+Comment=IP and MAC intelligence
+Exec=@@RADAR@@ device
+Icon=network-workgroup
+Terminal=true
+Categories=Network;
