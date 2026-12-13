@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Network Radar Suite
+GenericName=Network Visibility Suite
+Comment=Network discovery, DNS, Wi-Fi, and threat monitoring tools
+Exec=@@RADAR@@ hub
+Icon=network-wireless
+Terminal=false
+Categories=Network;Security;
+Keywords=network;radar;wifi;dns;security;
+StartupWMClass=network-radar-suite

@@ -9,5 +9,6 @@ libnotify-bin
 openssl
 procps
 python3
+python3-pyqt6
 sudo
 zsh

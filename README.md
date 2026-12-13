@@ -19,11 +19,15 @@ entry points for the individual tools.
 | `radar miner` | Crypto-mining malware scanning | No wireless hardware required |
 | `radar tcpdump` | Packet capture and threat hunting | Capture-capable interface and privileges |
 | `radar wifi` | Wi-Fi access-point and client scanning | Linux-supported Wi-Fi adapter; monitor mode for passive observation |
+| `radar` / `radar hub` | Graphical launcher for the whole suite | Desktop session; PyQt6 for the hub |
+| `radar menu` | Interactive terminal launcher | Any terminal |
 | `radar status` | Show managed/monitor interface role status | No radio changes are made |
 | `radar doctor` | Run read-only host diagnostics | No network contact |
 
-Running `radar` without a command opens the interactive launcher. Use
-`radar help` and `radar version` for command help and the installed version.
+Running `radar` without a command opens the graphical hub when a desktop
+session is available, and the terminal menu otherwise. `radar menu` always
+opens the terminal menu; each tool also runs directly. Use `radar help` and
+`radar version` for command help and the installed version.
 
 ## Install quickstart
 
@@ -40,8 +44,9 @@ radar help
 ```
 
 User mode installs the complete runtime under `~/.local` by default, creates
-desktop entries, and preserves any existing configuration. Use
-`--prefix /absolute/path` for another location. On Debian or Kali, system mode
+a single desktop entry for the launcher, and preserves any existing
+configuration. Use `--prefix /absolute/path` for another location. On apt-based
+Debian, Ubuntu, Kali, or Linux Mint, system mode
 can install selected packaged dependencies:
 
 ```sh
@@ -49,16 +54,19 @@ can install selected packaged dependencies:
 ./install.sh --system --wifi --capture
 ```
 
-Package selectors affect system dependencies only; user mode always installs
-all commands. The installer does not configure NetworkManager, udev, services,
+The hub needs PyQt6 (`python3-pyqt6`); without it `radar` falls back to the
+terminal menu. Package selectors affect system dependencies only; user mode
+always installs all commands. The installer does not configure NetworkManager, udev, services,
 or radio modes. See [Installation](docs/INSTALL.md) for dry runs, backups,
 selection options, and system-mode details.
 
 ## Platforms and hardware
 
-Kali Linux and Debian are supported. The user runtime may work on other Linux
-distributions on a best-effort basis; system package installation is limited
-to apt-based Debian and Kali.
+Kali Linux, Debian, Ubuntu, and Linux Mint are supported. The user runtime may
+work on other Linux distributions on a best-effort basis; system package
+installation is limited to apt-based Debian, Ubuntu, Kali, and Linux Mint.
+The graphical hub requires PyQt6 and falls back to the terminal menu when it
+is unavailable.
 
 ARP, device, DNS, and miner workflows do not require wireless hardware.
 Management-frame monitoring and passive Wi-Fi capture require a compatible
@@ -78,6 +86,9 @@ The default user configuration is
 4. built-in defaults.
 
 Key settings are `MGMT_IF`, `MON_IF`, `TERMINAL`, and `RADAR_REPORT_ROOT`.
+When `MGMT_IF` is unset or empty, the launcher uses the interface of the
+default route; `MON_IF` then resolves to the first other wireless adapter.
+Set them explicitly on hosts with several adapters or unusual routing.
 Interface names are host-specific. The doctor also recognizes
 `MGMT_IF_REQUIRED=true` and `MON_IF_REQUIRED=true` when missing configured
 interfaces must be failures rather than warnings. Start from

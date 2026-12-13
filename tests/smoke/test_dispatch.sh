@@ -48,7 +48,7 @@ done
 [[ "$(<"$LOG")" == "wifi-role|status" ]]
 
 : >"$LOG"
-printf '1\n' | "$RADAR" >/dev/null
+printf '1\n' | "$RADAR" menu >/dev/null
 [[ "$(<"$LOG")" == "arp-radar-app|" ]]
 
 set +e
@@ -62,8 +62,8 @@ set -e
 
 "$RADAR" --help | grep -q '^Usage: radar'
 "$RADAR" help | grep -q 'tcpdump'
-"$RADAR" --version | grep -q '^radar 0\.1\.0$'
-"$RADAR" version | grep -q '^radar 0\.1\.0$'
+"$RADAR" --version | grep -q '^radar 0\.2\.0$'
+"$RADAR" version | grep -q '^radar 0\.2\.0$'
 
 cp "$RADAR" "$TMP/install/bin/radar"
 cat >"$TMP/install/bin/radar-doctor" <<'EOF'

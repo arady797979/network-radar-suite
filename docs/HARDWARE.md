@@ -18,6 +18,11 @@ A two-adapter setup is recommended:
 - `MGMT_IF`: managed mode for ordinary connectivity and active scans.
 - `MON_IF`: monitor mode for wireless observation and capture.
 
+When these are left unset, the launchers auto-detect them: the default-route
+interface becomes `MGMT_IF`, and the first other wireless adapter becomes
+`MON_IF`. Set both explicitly when the host has multiple adapters and the
+automatic choice is wrong.
+
 Using one adapter for both roles can interrupt connectivity. USB adapters may
 also be limited by port power, bus bandwidth, radio interference, or virtual
 machine USB passthrough.

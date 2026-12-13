@@ -14,7 +14,11 @@ CYAN=$'\e[1;36m'
 RED=$'\e[1;31m'
 RESET=$'\e[0m'
 
-MON_IF="${MON_IF:-wlan1}"
+MON_IF="${MON_IF:-}"
+if [[ -z "$MON_IF" ]]; then
+  print -u2 "mgmt-radar-app: no monitor-mode adapter detected; set MON_IF in radar.conf"
+  exit 1
+fi
 
 clear
 echo "${BOLD}${BLUE}====================================================================${RESET}"

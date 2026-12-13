@@ -16,6 +16,28 @@ SELF="$(resolve_path "${BASH_SOURCE[0]}")"
 BIN_DIR="$(dirname "$SELF")"
 REPO_ROOT="$(cd -P -- "$BIN_DIR/.." && pwd)"
 
+detect_mgmt_if() {
+  local dev=""
+  if command -v ip >/dev/null 2>&1; then
+    dev="$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
+  fi
+  if [[ -z "$dev" || ! -d "/sys/class/net/$dev" ]]; then
+    dev="$(find /sys/class/net -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | grep -vx lo | head -n 1)"
+  fi
+  printf '%s' "$dev"
+}
+
+detect_mon_if() {
+  local mgmt="$1" path iface
+  for path in /sys/class/net/*; do
+    iface="${path##*/}"
+    [[ -e "$path/wireless" ]] || continue
+    [[ "$iface" == "$mgmt" ]] && continue
+    printf '%s' "$iface"
+    return 0
+  done
+}
+
 load_config() {
   local user_config="${XDG_CONFIG_HOME:-$HOME/.config}/radar-suite/radar.conf"
   local config=""
@@ -38,8 +60,9 @@ load_config() {
     source "$config"
   fi
 
-  export MGMT_IF="${MGMT_IF:-wlan0}"
-  export MON_IF="${MON_IF:-wlan1}"
+  if [[ -z "${MGMT_IF:-}" ]]; then MGMT_IF="$(detect_mgmt_if)"; fi
+  if [[ -z "${MON_IF:-}" ]]; then MON_IF="$(detect_mon_if "$MGMT_IF")"; fi
+  export MGMT_IF MON_IF
   if [[ -n "${RADAR_REPORT_ROOT:-}" ]]; then
     export RADAR_REPORT_ROOT
   fi
@@ -55,16 +78,21 @@ else
   LIBEXEC="$REPO_ROOT/libexec/radar-suite"
 fi
 
-VERSION="0.1.0"
-if [[ -r "$REPO_ROOT/VERSION" ]]; then
-  VERSION="$(<"$REPO_ROOT/VERSION")"
-fi
+VERSION="0.2.0"
+for version_file in "$REPO_ROOT/VERSION" "$REPO_ROOT/share/radar-suite/VERSION"; do
+  if [[ -r "$version_file" ]]; then
+    VERSION="$(<"$version_file")"
+    break
+  fi
+done
 
 usage() {
   cat <<'EOF'
 Usage: radar [command]
 
 Commands:
+  hub       Open the graphical launcher (falls back to menu)
+  menu      Open the interactive terminal launcher
   arp       ARP discovery and spoof monitor
   device    IP and MAC intelligence
   dns       DNS integrity scanner
@@ -89,21 +117,16 @@ run_app() {
 }
 
 interactive() {
+  printf '\033[1;36mNetwork Radar Suite\033[0m %s\n\n' "$VERSION"
   cat <<'EOF'
-Network Radar Suite
-
-  1) ARP radar
-  2) Device radar
-  3) DNS radar
-  4) Management-frame radar
-  5) Miner radar
-  6) Tcpdump radar
-  7) Wi-Fi radar
-  8) Wi-Fi status
-  9) Doctor
+  1) ARP radar            5) Miner radar
+  2) Device radar         6) Tcpdump radar
+  3) DNS radar            7) Wi-Fi radar
+  4) Management radar     8) Wi-Fi status
+                          9) Doctor
   0) Exit
 EOF
-  printf 'Choice [0-9]: '
+  printf '\nChoice: '
   read -r choice
   case "$choice" in
     1) run_app arp-radar-app ;;
@@ -120,6 +143,24 @@ EOF
   esac
 }
 
+run_hub() {
+  local hub="$LIBEXEC/radar-hub"
+  if [[ ! -x "$hub" ]]; then
+    printf 'radar: launcher not found: %s\n' "$hub" >&2
+    exit 127
+  fi
+  if ! python3 -c 'import PyQt6' >/dev/null 2>&1; then
+    printf 'radar: PyQt6 is not installed (sudo apt install python3-pyqt6)\n' >&2
+    exec "$SELF" menu
+  fi
+  export RADAR_VERSION="$VERSION"
+  exec "$hub"
+}
+
+has_gui() {
+  [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]
+}
+
 run_doctor() {
   local doctor
   for doctor in "$BIN_DIR/radar-doctor" "$REPO_ROOT/radar-doctor"; do
@@ -133,7 +174,15 @@ run_doctor() {
 
 command="${1:-}"
 case "$command" in
-  "") interactive ;;
+  "")
+    if has_gui && python3 -c 'import PyQt6' >/dev/null 2>&1; then
+      run_hub
+    else
+      interactive
+    fi
+    ;;
+  hub) run_hub ;;
+  menu) interactive ;;
   arp) run_app arp-radar-app ;;
   device) run_app device-radar-app ;;
   dns) run_app dns-radar-app ;;

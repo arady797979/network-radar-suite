@@ -13,8 +13,12 @@ MAGENTA=$'\e[1;35m'
 CYAN=$'\e[1;36m'
 RESET=$'\e[0m'
 
-MON_IF="${MON_IF:-wlan1}"
-MGMT_IF="${MGMT_IF:-wlan0}"
+MON_IF="${MON_IF:-}"
+MGMT_IF="${MGMT_IF:-}"
+if [[ -z "$MGMT_IF" || -z "$MON_IF" ]]; then
+  print -u2 "wifi-radar-app: managed and monitor interfaces are required; set MGMT_IF and MON_IF in radar.conf"
+  exit 1
+fi
 TMP_DIR=$(mktemp -d /tmp/wifi_radar.XXXXXX)
 CSV_PREFIX="$TMP_DIR/capture"
 

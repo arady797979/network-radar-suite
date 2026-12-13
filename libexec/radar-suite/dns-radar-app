@@ -11,7 +11,11 @@ YELLOW=$'\e[1;33m'
 CYAN=$'\e[1;36m'
 RESET=$'\e[0m'
 
-MGMT_IF="${MGMT_IF:-wlan0}"
+MGMT_IF="${MGMT_IF:-}"
+if [[ -z "$MGMT_IF" ]]; then
+  print -u2 "dns-radar-app: no managed interface detected; set MGMT_IF in radar.conf"
+  exit 1
+fi
 
 clear
 echo "${BOLD}${BLUE}====================================================================${RESET}"

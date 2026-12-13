@@ -18,8 +18,33 @@ if [[ -r "$CONF" ]]; then
   . "$CONF"
 fi
 
-MGMT_IF="${MGMT_IF:-wlan0}"
-MON_IF="${MON_IF:-wlan1}"
+MGMT_IF="${MGMT_IF:-}"
+MON_IF="${MON_IF:-}"
+
+detect_mgmt_if() {
+  local dev=""
+  if command -v ip >/dev/null 2>&1; then
+    dev="$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
+  fi
+  if [[ -z "$dev" || ! -d "/sys/class/net/$dev" ]]; then
+    dev="$(find /sys/class/net -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | grep -vx lo | head -n 1)"
+  fi
+  printf '%s' "$dev"
+}
+
+detect_mon_if() {
+  local mgmt="$1" path iface
+  for path in /sys/class/net/*; do
+    iface="${path##*/}"
+    [[ -e "$path/wireless" ]] || continue
+    [[ "$iface" == "$mgmt" ]] && continue
+    printf '%s' "$iface"
+    return 0
+  done
+}
+
+[[ -n "$MGMT_IF" ]] || MGMT_IF="$(detect_mgmt_if)"
+[[ -n "$MON_IF" ]] || MON_IF="$(detect_mon_if "$MGMT_IF")"
 MON_MAC="${MON_MAC:-}"
 
 IW="$(command -v iw || true)";       IW="${IW:-/usr/sbin/iw}"

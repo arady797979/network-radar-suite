@@ -91,7 +91,8 @@ for template in "$ROOT"/desktop/*.desktop.in; do
     }
   done
   [[ "$(grep -Fc "$desktop_marker" "$template")" -eq 1 ]]
-  grep -Eq "^Exec=${desktop_marker} (arp|device|dns|mgmt|miner|tcpdump|wifi)$" "$template"
+  grep -Eq "^Exec=${desktop_marker} hub$" "$template"
+  grep -Fqx 'Terminal=false' "$template"
   if command -v desktop-file-validate >/dev/null 2>&1; then
     rendered="$TMP/$(basename -- "$template" .in)"
     sed "s#${desktop_marker}#/usr/bin/true#" "$template" >"$rendered"
