@@ -46,12 +46,12 @@ PATH="$PREFIX/bin:$PATH" radar-doctor --help >/dev/null
 [[ -L "$PREFIX/bin/wifi-role" ]]
 [[ "$(readlink "$PREFIX/bin/arp-radar")" == ../lib/radar-suite/arp-radar ]]
 [[ "$(<"$XDG_CONFIG_HOME/radar-suite/radar.conf")" == MGMT_IF=preserved0 ]]
-[[ -f "$XDG_DATA_HOME/applications/network-radar-suite-wifi.desktop" ]]
-grep -Fqx "Exec=\"$PREFIX/bin/radar\" wifi" \
-  "$XDG_DATA_HOME/applications/network-radar-suite-wifi.desktop"
+[[ -f "$XDG_DATA_HOME/applications/network-radar-suite.desktop" ]]
+grep -Fqx "Exec=\"$PREFIX/bin/radar\" hub" \
+  "$XDG_DATA_HOME/applications/network-radar-suite.desktop"
 desktop_marker='@@''RADAR@@'
-! grep -Fq "$desktop_marker" "$XDG_DATA_HOME/applications/network-radar-suite-wifi.desktop"
-! grep -Eq 'Exec=.*(\$\{|`)' "$XDG_DATA_HOME/applications/network-radar-suite-wifi.desktop"
+! grep -Fq "$desktop_marker" "$XDG_DATA_HOME/applications/network-radar-suite.desktop"
+! grep -Eq 'Exec=.*(\$\{|`)' "$XDG_DATA_HOME/applications/network-radar-suite.desktop"
 [[ -f "$XDG_STATE_HOME/radar-suite/install-manifest" ]]
 ! grep -Fqx "$XDG_CONFIG_HOME/radar-suite/radar.conf" \
   "$XDG_STATE_HOME/radar-suite/install-manifest"

@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Network Radar Suite - graphical launcher hub.
+
+A single window that launches every terminal radar tool in the operator's
+preferred terminal. PyQt6 is optional at development time; when it is missing
+the hub falls back to the classic terminal menu.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import shutil
+import sys
+
+DESKTOP_NAME = "network-radar-suite"
+
+LIBEXEC = os.path.dirname(os.path.realpath(__file__))
+REPO_ROOT = os.path.dirname(os.path.dirname(LIBEXEC))
+
+
+def suite_version() -> str:
+    env = os.environ.get("RADAR_VERSION")
+    if env:
+        return env
+    for path in (
+        os.path.join(REPO_ROOT, "VERSION"),
+        os.path.join(REPO_ROOT, "share", "radar-suite", "VERSION"),
+    ):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                return handle.read().strip()
+        except OSError:
+            continue
+    return "0.2.0"
+
+
+VERSION = suite_version()
+
+TOOLS = [
+    {
+        "key": "arp",
+        "name": "ARP Radar",
+        "desc": "Layer-2 discovery and spoof detection",
+        "glyph": "\u25ce",
+        "needs_mon": False,
+    },
+    {
+        "key": "device",
+        "name": "Device Radar",
+        "desc": "IP and MAC intelligence",
+        "glyph": "\u25a3",
+        "needs_mon": False,
+    },
+    {
+        "key": "dns",
+        "name": "DNS Radar",
+        "desc": "Resolver integrity and hijack checks",
+        "glyph": "\u2318",
+        "needs_mon": False,
+    },
+    {
+        "key": "mgmt",
+        "name": "Mgmt Radar",
+        "desc": "802.11 management-frame monitor",
+        "glyph": "\u25c8",
+        "needs_mon": True,
+    },
+    {
+        "key": "miner",
+        "name": "Miner Radar",
+        "desc": "Crypto-mining malware scanner",
+        "glyph": "\u25b2",
+        "needs_mon": False,
+    },
+    {
+        "key": "tcpdump",
+        "name": "Tcpdump Radar",
+        "desc": "Packet capture and threat hunting",
+        "glyph": "\u2261",
+        "needs_mon": True,
+    },
+    {
+        "key": "wifi",
+        "name": "Wi-Fi Radar",
+        "desc": "Access points and client survey",
+        "glyph": "\u25c9",
+        "needs_mon": True,
+    },
+]
+
+STYLE = """
+QMainWindow, #root { background: #0f1319; }
+#title { color: #f2f6fb; font-size: 22px; font-weight: 700; }
+#subtitle { color: #7f8b9b; font-size: 12px; }
+#version { color: #6f7c8c; font-size: 11px; }
+QFrame#card {
+    background: #161c24;
+    border: 1px solid #222b36;
+    border-radius: 12px;
+}
+QFrame#card:hover { border: 1px solid #35c6d8; background: #182029; }
+#glyph { color: #35c6d8; font-size: 26px; }
+#toolName { color: #eef3f9; font-size: 14px; font-weight: 600; }
+#toolDesc { color: #8391a1; font-size: 11px; }
+#badge { color: #b98a2e; font-size: 10px; }
+#launch {
+    background: #1d2733; color: #cfe9ee; border: 1px solid #2b3947;
+    border-radius: 7px; padding: 5px 12px; font-size: 11px; font-weight: 600;
+}
+#launch:hover { background: #35c6d8; color: #08131a; border-color: #35c6d8; }
+QPushButton#foot {
+    background: transparent; color: #8c99a8; border: 1px solid #232d39;
+    border-radius: 7px; padding: 6px 14px; font-size: 11px;
+}
+QPushButton#foot:hover { color: #eaf3f8; border-color: #35c6d8; }
+#statusOk { color: #58c98a; font-size: 11px; }
+#statusOff { color: #5b6878; font-size: 11px; }
+#note { color: #5f6c7c; font-size: 10px; }
+"""
+
+
+def load_config() -> dict[str, str]:
+    """Read simple shell assignments from the radar configuration."""
+    candidates = []
+    if os.environ.get("RADAR_CONFIG"):
+        candidates.append(os.environ["RADAR_CONFIG"])
+    candidates.append(
+        os.path.join(
+            os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+            "radar-suite",
+            "radar.conf",
+        )
+    )
+    candidates.append("/etc/radar-suite/radar.conf")
+
+    values: dict[str, str] = {}
+    for path in candidates:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                for raw in handle:
+                    line = raw.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    match = re.match(r"^(?:export\s+)?([A-Z_][A-Z0-9_]*)=(.*)$", line)
+                    if not match:
+                        continue
+                    key, value = match.groups()
+                    value = value.strip()
+                    if value.startswith("${") and value.endswith("}"):
+                        inner = value[2:-1]
+                        default = inner.split(":-", 1)[1] if ":-" in inner else ""
+                        value = default
+                    elif value.startswith("$"):
+                        value = os.environ.get(value[1:].strip("{}"), "")
+                    try:
+                        values[key] = shlex.split(value)[0] if value else ""
+                    except ValueError:
+                        values[key] = value
+        except OSError:
+            continue
+        if values:
+            break
+    return values
+
+
+def default_route_iface() -> str:
+    try:
+        with open("/proc/net/route", "r", encoding="utf-8") as handle:
+            next(handle, None)
+            for line in handle:
+                fields = line.split()
+                if len(fields) > 2 and fields[1] == "00000000":
+                    return fields[0]
+    except OSError:
+        pass
+    return ""
+
+
+def all_ifaces() -> list[str]:
+    try:
+        return sorted(name for name in os.listdir("/sys/class/net") if name != "lo")
+    except OSError:
+        return []
+
+
+def detect_mgmt_if() -> str:
+    route = default_route_iface()
+    if route and os.path.isdir(f"/sys/class/net/{route}"):
+        return route
+    candidates = all_ifaces()
+    return candidates[0] if candidates else ""
+
+
+def detect_mon_if(mgmt: str) -> str:
+    for iface in all_ifaces():
+        if iface != mgmt and os.path.isdir(f"/sys/class/net/{iface}/wireless"):
+            return iface
+    return ""
+
+
+def interface_present(name: str) -> bool:
+    if not name:
+        return False
+    try:
+        import socket
+
+        socket.if_nametoindex(name)
+        return True
+    except OSError:
+        return False
+
+
+def radar_command() -> str:
+    found = shutil.which("radar")
+    if found:
+        return found
+    return os.path.join(REPO_ROOT, "bin", "radar")
+
+
+def terminal_command() -> str:
+    configured = os.environ.get("TERMINAL") or load_config().get("TERMINAL")
+    if configured:
+        first = shlex.split(configured)[0]
+        if shutil.which(first):
+            return configured
+    for candidate in ("x-terminal-emulator", "konsole", "xfce4-terminal", "xterm"):
+        if shutil.which(candidate):
+            return candidate
+    return ""
+
+
+def spawn_in_terminal(radar_bin: str, args: list[str]) -> None:
+    terminal = terminal_command()
+    if not terminal:
+        print("radar-hub: no terminal emulator found", file=sys.stderr)
+        return
+    inner = " ".join(shlex.quote(part) for part in [radar_bin, *args])
+    command = f"{inner}; code=$?; echo; read -r -p 'Press Enter to close...' _; exit $code"
+    argv = [*shlex.split(terminal), "-e", "bash", "-lc", command]
+    from PyQt6.QtCore import QProcess
+
+    QProcess.startDetached(argv[0], argv[1:])
+
+
+def fail_missing_qt() -> None:
+    radar_bin = radar_command()
+    sys.stderr.write(
+        "radar-hub: PyQt6 is not installed.\n"
+        "Install it with: sudo apt install python3-pyqt6\n"
+        "Falling back to the terminal menu.\n"
+    )
+    os.execv(radar_bin, [radar_bin, "menu"])
+
+
+def build_ui() -> None:
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QGuiApplication, QShortcut, QKeySequence
+    from PyQt6.QtWidgets import (
+        QApplication,
+        QFrame,
+        QGridLayout,
+        QHBoxLayout,
+        QLabel,
+        QMainWindow,
+        QPushButton,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    QGuiApplication.setDesktopFileName(DESKTOP_NAME)
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("Network Radar Suite")
+    app.setApplicationVersion(VERSION)
+    app.setOrganizationName("Network Radar Suite")
+
+    config = load_config()
+    mgmt_if = (
+        config.get("MGMT_IF")
+        or os.environ.get("MGMT_IF")
+        or detect_mgmt_if()
+    )
+    mon_if = config.get("MON_IF") or os.environ.get("MON_IF") or detect_mon_if(mgmt_if)
+    radar_bin = radar_command()
+
+    window = QMainWindow()
+    window.setWindowTitle("Network Radar Suite")
+    window.resize(980, 620)
+    window.setStyleSheet(STYLE)
+
+    root = QWidget()
+    root.setObjectName("root")
+    window.setCentralWidget(root)
+    outer = QVBoxLayout(root)
+    outer.setContentsMargins(28, 24, 28, 20)
+    outer.setSpacing(18)
+
+    header = QHBoxLayout()
+    titles = QVBoxLayout()
+    titles.setSpacing(3)
+    title = QLabel("Network Radar Suite")
+    title.setObjectName("title")
+    subtitle = QLabel("Network visibility and defensive monitoring tools")
+    subtitle.setObjectName("subtitle")
+    titles.addWidget(title)
+    titles.addWidget(subtitle)
+    header.addLayout(titles)
+    header.addStretch(1)
+
+    status_box = QVBoxLayout()
+    status_box.setSpacing(3)
+    status_box.addWidget(QLabel(f"v{VERSION}"), alignment=Qt.AlignmentFlag.AlignRight)
+
+    for label, iface in (("managed", mgmt_if), ("monitor", mon_if)):
+        present = interface_present(iface)
+        mark = "\u25cf" if present else "\u25cb"
+        dot = QLabel(f"{mark} {iface} \u00b7 {label}")
+        dot.setObjectName("statusOk" if present else "statusOff")
+        dot.setAlignment(Qt.AlignmentFlag.AlignRight)
+        status_box.addWidget(dot)
+    header.addLayout(status_box)
+    outer.addLayout(header)
+
+    grid = QGridLayout()
+    grid.setSpacing(14)
+    for index, tool in enumerate(TOOLS):
+        card = QFrame()
+        card.setObjectName("card")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(18, 16, 18, 14)
+        card_layout.setSpacing(4)
+
+        top = QHBoxLayout()
+        glyph = QLabel(tool["glyph"])
+        glyph.setObjectName("glyph")
+        top.addWidget(glyph)
+        top.addStretch(1)
+        if tool["needs_mon"]:
+            badge = QLabel("needs monitor-mode adapter")
+            badge.setObjectName("badge")
+            top.addWidget(badge)
+        card_layout.addLayout(top)
+
+        name = QLabel(tool["name"])
+        name.setObjectName("toolName")
+        desc = QLabel(tool["desc"])
+        desc.setObjectName("toolDesc")
+        desc.setWordWrap(True)
+        card_layout.addWidget(name)
+        card_layout.addWidget(desc)
+        card_layout.addStretch(1)
+
+        launch = QPushButton("Launch \u2192")
+        launch.setObjectName("launch")
+        launch.setCursor(Qt.CursorShape.PointingHandCursor)
+        launch.clicked.connect(
+            lambda _checked=False, key=tool["key"]: spawn_in_terminal(radar_bin, [key])
+        )
+        card_layout.addWidget(launch, alignment=Qt.AlignmentFlag.AlignLeft)
+        grid.addWidget(card, index // 3, index % 3)
+    outer.addLayout(grid, 1)
+
+    footer = QHBoxLayout()
+    footer.setSpacing(10)
+    for text, args in (
+        ("Doctor", ["doctor"]),
+        ("Wi-Fi status", ["status"]),
+    ):
+        button = QPushButton(text)
+        button.setObjectName("foot")
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.clicked.connect(
+            lambda _checked=False, a=args: spawn_in_terminal(radar_bin, a)
+        )
+        footer.addWidget(button)
+
+    config_path = os.path.join(
+        os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+        "radar-suite",
+        "radar.conf",
+    )
+    config_button = QPushButton("Edit config")
+    config_button.setObjectName("foot")
+    config_button.setCursor(Qt.CursorShape.PointingHandCursor)
+    config_button.clicked.connect(lambda: os.path.exists(config_path) and QProcessOpen(config_path))
+    footer.addWidget(config_button)
+    footer.addStretch(1)
+    note = QLabel("Tools run in a terminal · privileged steps prompt for sudo")
+    note.setObjectName("note")
+    footer.addWidget(note)
+
+    quit_button = QPushButton("Close")
+    quit_button.setObjectName("foot")
+    quit_button.setCursor(Qt.CursorShape.PointingHandCursor)
+    quit_button.clicked.connect(window.close)
+    footer.addWidget(quit_button)
+    outer.addLayout(footer)
+
+    QShortcut(QKeySequence("Ctrl+Q"), window, activated=window.close)
+    QShortcut(QKeySequence("Esc"), window, activated=window.close)
+
+    window.show()
+    sys.exit(app.exec())
+
+
+def QProcessOpen(path: str) -> None:
+    from PyQt6.QtCore import QProcess
+
+    QProcess.startDetached("xdg-open", [path])
+
+
+if __name__ == "__main__":
+    try:
+        import PyQt6  # noqa: F401
+    except ImportError:
+        fail_missing_qt()
+    build_ui()

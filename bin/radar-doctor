@@ -66,6 +66,28 @@ config_default_value() {
   printf '%s' "$value"
 }
 
+detect_mgmt_if() {
+  local dev=""
+  if command -v ip >/dev/null 2>&1; then
+    dev="$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
+  fi
+  if [[ -z "$dev" || ! -d "/sys/class/net/$dev" ]]; then
+    dev="$(find /sys/class/net -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | grep -vx lo | head -n 1)"
+  fi
+  printf '%s' "$dev"
+}
+
+detect_mon_if() {
+  local mgmt="$1" path iface
+  for path in /sys/class/net/*; do
+    iface="${path##*/}"
+    [[ -e "$path/wireless" ]] || continue
+    [[ "$iface" == "$mgmt" ]] && continue
+    printf '%s' "$iface"
+    return 0
+  done
+}
+
 user_config="${XDG_CONFIG_HOME:-$HOME/.config}/radar-suite/radar.conf"
 config_file=""
 config_source="defaults"
@@ -129,8 +151,8 @@ else
   fi
 fi
 
-MGMT_IF="${MGMT_IF:-wlan0}"
-MON_IF="${MON_IF:-wlan1}"
+if [[ -z "$MGMT_IF" ]]; then MGMT_IF="$(detect_mgmt_if)"; fi
+if [[ -z "$MON_IF" ]]; then MON_IF="$(detect_mon_if "$MGMT_IF")"; fi
 TERMINAL="${TERMINAL:-x-terminal-emulator}"
 RADAR_REPORT_ROOT="${RADAR_REPORT_ROOT:-$HOME}"
 
@@ -141,7 +163,7 @@ elif [[ -r /etc/os-release ]]; then
   os_id="$(awk -F= '$1 == "ID" {gsub(/^["\047]|["\047]$/, "", $2); print $2; exit}' /etc/os-release)"
   os_id="${os_id:-unknown}"
   case "$os_id" in
-    debian|kali) add_result ok os "supported Linux distribution: $os_id" ;;
+    debian|kali|ubuntu|linuxmint|pop) add_result ok os "supported Linux distribution: $os_id" ;;
     *) add_result warn os "Linux distribution is best effort: $os_id" ;;
   esac
 else
@@ -177,6 +199,11 @@ if command -v python3 >/dev/null 2>&1; then
       add_result warn "python:$module" "feature-specific module is not importable"
     fi
   done
+  if python3 -c 'import PyQt6' >/dev/null 2>&1; then
+    add_result ok python:PyQt6 "graphical launcher is available"
+  else
+    add_result warn python:PyQt6 "graphical launcher unavailable; install python3-pyqt6"
+  fi
 fi
 
 check_interface() {

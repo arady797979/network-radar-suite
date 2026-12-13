@@ -1,13 +1,16 @@
 # Architecture
 
 Network Radar Suite is a collection of terminal-oriented monitoring engines
-and interactive launchers. Kali Linux and Debian are supported; other Linux
-distributions are best effort.
+with one graphical launcher hub and a terminal-menu fallback. Kali Linux,
+Debian, Ubuntu, and Linux Mint are supported; other Linux distributions are
+best effort.
 
 ## Components
 
-- `bin/radar`: unified dispatcher and interactive command menu.
+- `bin/radar`: unified dispatcher, hub entry, and terminal command menu.
 - `bin/radar-doctor`: read-only host and dependency diagnostics.
+- `libexec/radar-suite/radar-hub`: PyQt6 launcher window; one desktop entry
+  opens it and each tool runs in the configured terminal.
 - `libexec/radar-suite/*-radar`: Bash or Python engines that collect,
   normalize, analyze, and report observations.
 - `libexec/radar-suite/*-radar-app`: Zsh launchers for interactive use.

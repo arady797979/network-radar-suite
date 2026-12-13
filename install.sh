@@ -9,7 +9,7 @@ Usage: ./install.sh MODE [OPTIONS]
 
 Modes:
   --user             Install a self-contained user runtime
-  --system           Install Debian/Kali packages and system configuration
+  --system           Install apt-based Debian/Ubuntu packages and system configuration
   --all              Perform both user and system installation
 
 Selection:
@@ -217,6 +217,7 @@ install_user() {
 
   install_copy "$ROOT/bin/radar" "$prefix/bin/radar" 0755
   install_copy "$ROOT/bin/radar-doctor" "$prefix/bin/radar-doctor" 0755
+  install_copy "$ROOT/VERSION" "$prefix/share/radar-suite/VERSION" 0644
   for file in "$ROOT"/libexec/radar-suite/*; do
     name="$(basename -- "$file")"
     target="$prefix/lib/radar-suite/$name"
@@ -278,14 +279,15 @@ root_run() {
 }
 
 install_system() {
-  local os_id="" group package config_target=/etc/radar-suite/radar.conf
+  local os_id="" os_like="" group package config_target=/etc/radar-suite/radar.conf
   local system_manifest=/var/lib/radar-suite/install-manifest
   declare -a packages=() missing=()
   if [[ -r /etc/os-release ]]; then
     os_id="$(awk -F= '$1 == "ID" {gsub(/^["\047]|["\047]$/, "", $2); print $2; exit}' /etc/os-release)"
+    os_like="$(awk -F= '$1 == "ID_LIKE" {gsub(/^["\047]|["\047]$/, "", $2); print $2; exit}' /etc/os-release)"
   fi
-  [[ "$os_id" == debian || "$os_id" == kali ]] || {
-    printf 'install.sh: system mode supports only apt-based Debian and Kali\n' >&2
+  printf '%s %s\n' "$os_id" "$os_like" | grep -qwE 'debian|kali|ubuntu|linuxmint' || {
+    printf 'install.sh: system mode supports apt-based Debian, Ubuntu, Kali, and Linux Mint\n' >&2
     return 1
   }
   command -v apt-get >/dev/null 2>&1 && command -v dpkg-query >/dev/null 2>&1 || {

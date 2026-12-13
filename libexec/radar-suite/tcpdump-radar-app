@@ -14,8 +14,12 @@ CYAN=$'\e[1;36m'
 RED=$'\e[1;31m'
 RESET=$'\e[0m'
 
-MON_IF="${MON_IF:-wlan1}"
-MGMT_IF="${MGMT_IF:-wlan0}"
+MON_IF="${MON_IF:-}"
+MGMT_IF="${MGMT_IF:-}"
+if [[ -z "$MON_IF" || -z "$MGMT_IF" ]]; then
+  print -u2 "tcpdump-radar-app: managed and monitor interfaces are required; set MGMT_IF and MON_IF in radar.conf"
+  exit 1
+fi
 
 clear
 echo "${BOLD}${BLUE}====================================================================${RESET}"

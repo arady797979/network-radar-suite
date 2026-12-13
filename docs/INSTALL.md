@@ -1,8 +1,9 @@
 # Installation
 
-Kali Linux and Debian are supported. Other Linux distributions can use the
-user runtime on a best-effort basis, but system package installation is
-deliberately limited to apt-based Debian and Kali.
+Kali Linux, Debian, Ubuntu, and Linux Mint are supported. Other Linux
+distributions can use the user runtime on a best-effort basis, but system
+package installation is deliberately limited to apt-based Debian, Ubuntu,
+Kali, and Linux Mint.
 
 ## User installation
 
@@ -12,8 +13,9 @@ deliberately limited to apt-based Debian and Kali.
 
 The default prefix is `~/.local`; override it with `--prefix DIR`. The install
 contains `bin/radar`, `bin/radar-doctor`, the complete
-`lib/radar-suite` runtime, compatibility command links, and seven desktop
-entries. It does not depend on the source checkout afterward.
+`lib/radar-suite` runtime, compatibility command links, and one desktop
+entry for the graphical launcher. It does not depend on the source checkout
+afterward.
 
 The installer creates
 `${XDG_CONFIG_HOME:-~/.config}/radar-suite/radar.conf` only when absent.
@@ -25,7 +27,7 @@ never silently discarded. Before an approved replacement, the original is
 copied under `${XDG_STATE_HOME:-~/.local/state}/radar-suite/backups` with its
 path identity preserved. Re-running the same installation is safe.
 
-Desktop entries are rendered during installation and use the absolute
+The desktop entry is rendered during installation and uses the absolute
 `PREFIX/bin/radar` path, so they also work with a custom absolute prefix.
 
 Ensure `PREFIX/bin` is on `PATH`, then check the host without network access:
@@ -40,7 +42,7 @@ Configuration precedence is `RADAR_CONFIG`, the user configuration, then
 `MGMT_IF_REQUIRED=true` or `MON_IF_REQUIRED=true` when a configured interface
 must be treated as required.
 
-## Debian/Kali packages
+## Debian/Ubuntu packages
 
 System mode reads `packaging/apps.conf` and the package-group manifests. It
 uses `dpkg-query` to select only missing packages, then invokes `apt-get`
