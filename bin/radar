@@ -78,7 +78,7 @@ else
   LIBEXEC="$REPO_ROOT/libexec/radar-suite"
 fi
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 for version_file in "$REPO_ROOT/VERSION" "$REPO_ROOT/share/radar-suite/VERSION"; do
   if [[ -r "$version_file" ]]; then
     VERSION="$(<"$version_file")"
@@ -172,6 +172,16 @@ run_doctor() {
   exit 127
 }
 
+run_help() {
+  local helper
+  for helper in "$BIN_DIR/radar-help" "$REPO_ROOT/bin/radar-help"; do
+    if [[ -x "$helper" ]]; then
+      exec "$helper"
+    fi
+  done
+  usage
+}
+
 command="${1:-}"
 case "$command" in
   "")
@@ -199,6 +209,6 @@ case "$command" in
     ;;
   doctor) run_doctor ;;
   version|--version) printf 'radar %s\n' "$VERSION" ;;
-  help|--help|-h) usage ;;
+  help|--help|-h) run_help ;;
   *) printf 'radar: unknown command: %s\n\n' "$command" >&2; usage >&2; exit 2 ;;
 esac

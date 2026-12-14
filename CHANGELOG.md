@@ -6,8 +6,11 @@ versioning.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
 ### Added
 
+- `radar-help` reference card and zsh completion for `radar`/`radar-help`.
 - Graphical launcher hub (`radar hub`) with one desktop entry for the whole
   suite; per-tool desktop entries are replaced.
 - Interface auto-detection: `MGMT_IF` defaults to the default-route interface
@@ -28,5 +31,6 @@ versioning.
 
 - Initial pre-release foundation for the Network Radar Suite.
 
-[Unreleased]: https://example.test/network-radar-suite/compare/v0.1.0...HEAD
+[Unreleased]: https://example.test/network-radar-suite/compare/v0.3.0...HEAD
+[0.3.0]: https://example.test/network-radar-suite/releases/tag/v0.3.0
 [0.1.0]: https://example.test/network-radar-suite/releases/tag/v0.1.0

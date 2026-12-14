@@ -1,0 +1,48 @@
+#compdef radar radar-help
+# Zsh completion for the Network Radar Suite.
+
+_radar() {
+  if [[ $service == radar-help ]]; then
+    _message 'radar-help takes no arguments'
+    return
+  fi
+
+  local -a commands
+  commands=(
+    'hub:Open the graphical launcher'
+    'menu:Open the interactive terminal menu'
+    'arp:ARP discovery and spoof detection'
+    'device:IP and MAC intelligence'
+    'dns:DNS integrity and hijack checks'
+    'mgmt:802.11 management-frame monitor'
+    'miner:Crypto-mining malware scanner'
+    'tcpdump:Packet capture and threat hunting'
+    'wifi:Access-point and client survey'
+    'status:Managed and monitor interface roles'
+    'doctor:Read-only host and dependency checks'
+    'version:Show the installed version'
+    'help:Show command help'
+  )
+
+  _arguments -C \
+    '1:command:->command' \
+    '*::argument:->args'
+
+  case $state in
+    command)
+      _describe -t commands 'radar command' commands
+      ;;
+    args)
+      case $words[1] in
+        doctor)
+          _arguments \
+            '--json[emit machine-readable JSON]' \
+            '--help[show help]'
+          ;;
+      esac
+      ;;
+  esac
+}
+
+compdef _radar radar
+compdef _radar radar-help

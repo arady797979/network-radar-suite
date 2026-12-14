@@ -9,6 +9,8 @@ best effort.
 
 - `bin/radar`: unified dispatcher, hub entry, and terminal command menu.
 - `bin/radar-doctor`: read-only host and dependency diagnostics.
+- `bin/radar-help`: reference card with detected interfaces.
+- `completions/_radar`: zsh completion for `radar` and `radar-help`.
 - `libexec/radar-suite/radar-hub`: PyQt6 launcher window; one desktop entry
   opens it and each tool runs in the configured terminal.
 - `libexec/radar-suite/*-radar`: Bash or Python engines that collect,

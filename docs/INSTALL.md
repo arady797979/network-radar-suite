@@ -12,10 +12,10 @@ Kali, and Linux Mint.
 ```
 
 The default prefix is `~/.local`; override it with `--prefix DIR`. The install
-contains `bin/radar`, `bin/radar-doctor`, the complete
-`lib/radar-suite` runtime, compatibility command links, and one desktop
-entry for the graphical launcher. It does not depend on the source checkout
-afterward.
+contains `bin/radar`, `bin/radar-doctor`, `bin/radar-help`, the complete
+`lib/radar-suite` runtime, compatibility command links, one desktop entry for
+the graphical launcher, and zsh completion for `radar`/`radar-help`. It does
+not depend on the source checkout afterward.
 
 The installer creates
 `${XDG_CONFIG_HOME:-~/.config}/radar-suite/radar.conf` only when absent.

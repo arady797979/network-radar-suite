@@ -217,6 +217,8 @@ install_user() {
 
   install_copy "$ROOT/bin/radar" "$prefix/bin/radar" 0755
   install_copy "$ROOT/bin/radar-doctor" "$prefix/bin/radar-doctor" 0755
+  install_copy "$ROOT/bin/radar-help" "$prefix/bin/radar-help" 0755
+  install_copy "$ROOT/completions/_radar" "$prefix/share/zsh/site-functions/_radar" 0644
   install_copy "$ROOT/VERSION" "$prefix/share/radar-suite/VERSION" 0644
   for file in "$ROOT"/libexec/radar-suite/*; do
     name="$(basename -- "$file")"

@@ -33,7 +33,7 @@ def suite_version() -> str:
                 return handle.read().strip()
         except OSError:
             continue
-    return "0.2.0"
+    return "0.3.0"
 
 
 VERSION = suite_version()
