@@ -60,10 +60,12 @@ set -e
   exit 1
 }
 
-"$RADAR" --help | grep -q '^Usage: radar'
-"$RADAR" help | grep -q 'tcpdump'
-"$RADAR" --version | grep -q '^radar 0\.2\.0$'
-"$RADAR" version | grep -q '^radar 0\.2\.0$'
+"$RADAR" --help >"$TMP/help.out"
+grep -q 'Network Radar Suite' "$TMP/help.out"
+grep -q 'tcpdump' "$TMP/help.out"
+grep -q 'radar-help' "$TMP/help.out"
+"$RADAR" --version | grep -q '^radar 0\.3\.0$'
+"$RADAR" version | grep -q '^radar 0\.3\.0$'
 
 cp "$RADAR" "$TMP/install/bin/radar"
 cat >"$TMP/install/bin/radar-doctor" <<'EOF'

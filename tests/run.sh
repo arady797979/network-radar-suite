@@ -26,7 +26,8 @@ done
 
 mapfile -d '' -t bash_files < <(
   find "$ROOT" -type f \( -name '*.sh' -o -path "$ROOT/bin/radar" \
-    -o -path "$ROOT/bin/radar-doctor" -o -path "$ROOT/libexec/radar-suite/wifi-role" \
+    -o -path "$ROOT/bin/radar-doctor" -o -path "$ROOT/bin/radar-help" \
+    -o -path "$ROOT/libexec/radar-suite/wifi-role" \
     -o -path "$ROOT/libexec/radar-suite/device-radar" \) -print0
 )
 bash -n "${bash_files[@]}"
@@ -37,6 +38,7 @@ mapfile -d '' -t zsh_files < <(
     \( -name '*-radar-app' -o -name '*.zsh' \) -print0
 )
 zsh -n "${zsh_files[@]}"
+zsh -n "$ROOT/completions/_radar"
 printf 'zsh syntax: PASS\n'
 
 python3 - "$ROOT" <<'PY'

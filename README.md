@@ -21,13 +21,22 @@ entry points for the individual tools.
 | `radar wifi` | Wi-Fi access-point and client scanning | Linux-supported Wi-Fi adapter; monitor mode for passive observation |
 | `radar` / `radar hub` | Graphical launcher for the whole suite | Desktop session; PyQt6 for the hub |
 | `radar menu` | Interactive terminal launcher | Any terminal |
+| `radar-help` | Reference card for commands, tools, and interfaces | Any terminal |
 | `radar status` | Show managed/monitor interface role status | No radio changes are made |
 | `radar doctor` | Run read-only host diagnostics | No network contact |
 
 Running `radar` without a command opens the graphical hub when a desktop
 session is available, and the terminal menu otherwise. `radar menu` always
-opens the terminal menu; each tool also runs directly. Use `radar help` and
+opens the terminal menu; each tool also runs directly. `radar-help` prints a
+reference card with detected interfaces. Use `radar help` and
 `radar version` for command help and the installed version.
+
+Zsh completion is installed to `PREFIX/share/zsh/site-functions/_radar`.
+Enable it once in `~/.zshrc` before `compinit`:
+
+```sh
+fpath=("$HOME/.local/share/zsh/site-functions" $fpath)
+```
 
 ## Install quickstart
 
